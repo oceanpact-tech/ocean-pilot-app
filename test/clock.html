@@ -1,0 +1,11 @@
+<!doctype html><meta charset='utf-8'>
+<body style='margin:0;background:#000;color:#0f0;font:bold 10vw monospace'>
+<div id='t'></div>
+<video src='cena.mp4' autoplay loop muted style='width:100%'></video>
+<script>
+const p=n=>String(n).padStart(2,'0');
+function f(){const d=new Date();
+ t.textContent=p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds())+'.'+String(d.getMilliseconds()).padStart(3,'0');
+ requestAnimationFrame(f)}
+f()
+</script>
