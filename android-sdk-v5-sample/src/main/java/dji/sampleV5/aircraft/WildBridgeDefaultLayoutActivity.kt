@@ -1880,6 +1880,60 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         maxBwKbps = getSrtMaxBwKbps()
     )
 
+    private class SrtHttpField(val key: String, val pref: String, val options: IntArray, val current: () -> Int)
+
+    /**
+     * POST /video/srt/config, body e.g. {"kbps":3000,"iframeSec":2,"latencyMs":500}. Any subset of
+     * kbps, iframeSec, latencyMs, overheadPct, payloadSize, maxBwKbps; each must be one of the
+     * values the settings menu offers. Saves them like the menu does and restarts the stream only
+     * if something changed. Refused while the motors are on: the restart blanks the pilot's video.
+     */
+    private fun applySrtConfigFromHttp(body: String): org.json.JSONObject {
+        fun error(msg: String) = org.json.JSONObject().put("error", msg)
+        if (areMotorsOnKey.get(false)) {
+            return error("refused: motors are on (restarting the stream would blank the pilot's video)")
+        }
+        val json = try {
+            org.json.JSONObject(body.ifBlank { "{}" })
+        } catch (e: Exception) {
+            return error("invalid JSON: ${e.message}")
+        }
+        val fields = listOf(
+            SrtHttpField("kbps", PREF_SRT_KBPS, SRT_KBPS_OPTIONS, ::getSrtKbps),
+            SrtHttpField("iframeSec", PREF_SRT_IFRAME, SRT_IFRAME_OPTIONS, ::getSrtIframeSec),
+            SrtHttpField("latencyMs", PREF_SRT_LATENCY, SRT_LATENCY_OPTIONS, ::getSrtLatencyMs),
+            SrtHttpField("overheadPct", PREF_SRT_OVERHEAD, SRT_OVERHEAD_OPTIONS, ::getSrtOverheadPct),
+            SrtHttpField("payloadSize", PREF_SRT_PAYLOAD, SRT_PAYLOAD_OPTIONS, ::getSrtPayloadSize),
+            SrtHttpField("maxBwKbps", PREF_SRT_MAXBW, SRT_MAXBW_OPTIONS, ::getSrtMaxBwKbps)
+        )
+        val unknown = json.keys().asSequence().filter { k -> fields.none { it.key == k } }.toList()
+        if (unknown.isNotEmpty()) return error("unknown keys: $unknown (accepted: ${fields.map { it.key }})")
+
+        val updates = mutableListOf<Pair<SrtHttpField, Int>>()
+        for (f in fields) {
+            if (!json.has(f.key)) continue
+            val raw = json.get(f.key)
+            val num = raw as? Number
+            val v = num?.toInt()
+            if (num == null || v == null || v.toDouble() != num.toDouble() || v !in f.options) {
+                return error("${f.key}=$raw not allowed; options: ${f.options.joinToString()}")
+            }
+            updates += f to v
+        }
+        val changed = updates.filter { (f, v) -> f.current() != v }
+        if (changed.isNotEmpty()) {
+            val editor = sharedPreferences.edit()
+            changed.forEach { (f, v) -> editor.putInt(f.pref, v) }
+            editor.apply()
+            Log.i(TAG, "SRT config via HTTP: ${changed.joinToString { (f, v) -> "${f.key}=$v" }}")
+            runOnUiThread { applySrtServerConfiguration() }
+        }
+        return org.json.JSONObject()
+            .put("ok", true)
+            .put("restarting", changed.isNotEmpty())
+            .put("changed", org.json.JSONObject().apply { changed.forEach { (f, v) -> put(f.key, v) } })
+    }
+
 
     private fun showSrtChoiceDialog(
         title: String, prefKey: String, options: IntArray, current: Int, label: (Int) -> String
@@ -2567,8 +2621,9 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
                     return
                 }
 
-                // SRT video, read-only diagnostics (JSON): effective config and sender stats.
-                // Parameters are changed only from the app's settings menu.
+                // SRT video (JSON): effective config and sender stats, plus POST /video/srt/config
+                // for the test harness (test/srt_test_matrix.py). The POST accepts only the values
+                // the settings menu offers and is refused while the motors are on.
                 val path = uri.substringBefore("?")
                 if (path.startsWith("/video/srt")) {
                     val query = uri.substringAfter("?", "")
@@ -2582,7 +2637,9 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
                                 val n = Regex("(?:^|&)n=(\\d+)").find(query)?.groupValues?.get(1)?.toIntOrNull() ?: 60
                                 (srtStreamer?.statsHistory(n) ?: org.json.JSONArray()).toString()
                             }
-                            else -> """{"error":"read-only: GET /video/srt, GET /video/srt/stats, GET /video/srt/stats/history?n=60"}"""
+                            method == "POST" && path == "/video/srt/config" ->
+                                applySrtConfigFromHttp(postData).toString()
+                            else -> """{"error":"use GET /video/srt, GET /video/srt/stats, GET /video/srt/stats/history?n=60, POST /video/srt/config"}"""
                         }
                     } catch (e: Exception) {
                         org.json.JSONObject().put("error", e.message ?: e.javaClass.simpleName).toString()

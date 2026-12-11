@@ -3,7 +3,9 @@
 Bateria de testes SRT (app OceanPilot no DJI RC Plus -> MediaMTX).
 
 Roda no PC receptor (onde está o MediaMTX). Para cada rodada:
-  1. mostra o que configurar no MENU do app (os parâmetros só mudam pela UI);
+  1. envia os parâmetros da rodada ao app (POST http://<rc>:8080/video/srt/config), que
+     reinicia o stream. Com --manual (ou se o app recusar, ex.: motores ligados), mostra o
+     que configurar no MENU do app e espera Enter;
   2. espera o app reconectar e CONFERE a configuração efetiva lida do app
      (GET http://<rc>:8080/video/srt), inclusive a latência negociada;
   3. mede por N segundos, a 1 Hz:
@@ -11,6 +13,9 @@ Roda no PC receptor (onde está o MediaMTX). Para cada rodada:
        - emissor:  GET /video/srt/stats do app (stats libsrt do emissor + encoder);
        - vídeo:    ffprobe no RTSP local (fps real, keyframes, congelamentos);
   4. grava tudo em <saida>/<rodada>/ (padrão: test/resultados/srt-<plano>-<data>/) e uma linha-resumo em <saida>/resultados.csv.
+
+Resolução e FPS não fazem parte das rodadas: ajuste no menu do app antes (o script mostra
+os valores atuais no início).
 
 Opcional: --adb grava o logcat do app (SrtStreamer/VideoEncoder) da sessão inteira.
 
@@ -96,6 +101,16 @@ def get_json(url, timeout=3):
         return None
 
 
+def post_json(url, dados, timeout=5):
+    req = urllib.request.Request(url, data=json.dumps(dados).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
 def receptor(api, path):
     d = get_json(f"{api}/v3/srtconns/list")
     if not d:
@@ -135,6 +150,32 @@ def conferir(eff, alvo):
     if alvo.get("latencyMs") and neg is not None and neg != alvo["latencyMs"]:
         div.append(f"latência negociada {neg} ms != {alvo['latencyMs']} ms (o receptor pediu mais?)")
     return div
+
+
+def aplicar(app, alvo):
+    """Envia os parâmetros ao app. Retorna (ok, mensagem). Se o app reiniciou o stream,
+    espera a sessão antiga cair (sai de 'connected') antes de devolver, para que
+    esperar_config não confunda a sessão antiga com a nova."""
+    r = post_json(f"{app}/video/srt/config", {k: alvo[k] for k in BASE})
+    if r.get("error"):
+        return False, r["error"]
+    if not r.get("restarting"):
+        return True, "app já estava com essa configuração (sem reinício)"
+    t0 = time.time()
+    while time.time() - t0 < 10:
+        eff = get_json(f"{app}/video/srt", timeout=1)
+        if eff and eff.get("state") != "connected":
+            break
+        time.sleep(0.2)
+    return True, f"reiniciando o stream (mudou: {r.get('changed')})"
+
+
+def instrucoes_menu(alvo, anterior):
+    print("Configure no MENU do app (Settings):")
+    for k, item, fmt in MENU:
+        marca = "   <-- MUDA" if (anterior is None or anterior.get(k) != alvo[k]) else ""
+        print(f"   {item:26s} = {fmt(alvo[k])}{marca}")
+    input("Quando terminar de configurar, tecle Enter... ")
 
 
 def esperar_config(app, alvo, timeout=90):
@@ -341,6 +382,8 @@ def main():
     ap.add_argument("--saida", default=None,
                     help="pasta de saída (padrão: test/resultados/srt-<plano>-<data>)")
     ap.add_argument("--adb", action="store_true", help="gravar logcat do app via adb")
+    ap.add_argument("--manual", action="store_true",
+                    help="não enviar parâmetros ao app; pedir para configurar pelo menu")
     args = ap.parse_args()
     if args.plano == "bancada" and args.duracao == 120:
         args.duracao = 30
@@ -358,6 +401,9 @@ def main():
     if eff is None:
         sys.exit(f"ERRO: app não responde em {args.app}/video/srt (IP do RC? porta 8080 liberada?)")
     print(f"App: estado={eff.get('state')} libsrt={eff.get('libsrt')} runName={eff.get('runName')}")
+    req = eff.get("requested", {})
+    print(f"Resolução/FPS (ajuste no menu se não for o desejado): "
+          f"{req.get('width')}x{req.get('height')} @ {req.get('fps')} fps")
     if get_json(f"{args.api}/v3/srtconns/list") is None:
         sys.exit(f"ERRO: API do MediaMTX não responde em {args.api}")
 
@@ -382,11 +428,15 @@ def main():
                 alvo = eff.get("requested", {}) if eff else {}
             else:
                 anterior = rodadas[i - 2] if i > 1 else None
-                print("Configure no MENU do app (Settings):")
-                for k, item, fmt in MENU:
-                    marca = "   <-- MUDA" if (anterior is None or anterior.get(k) != alvo[k]) else ""
-                    print(f"   {item:26s} = {fmt(alvo[k])}{marca}")
-                input("Quando terminar de configurar, tecle Enter... ")
+                if args.manual:
+                    instrucoes_menu(alvo, anterior)
+                else:
+                    print("  enviando ao app: " + ", ".join(f"{item}={fmt(alvo[k])}" for k, item, fmt in MENU))
+                    ok, msg = aplicar(args.app, alvo)
+                    print(f"  {msg}")
+                    if not ok:
+                        print("  O app recusou; configure manualmente.")
+                        instrucoes_menu(alvo, anterior)
                 print("  aguardando o app reconectar com essa configuração...")
                 eff, div = esperar_config(args.app, alvo)
 
