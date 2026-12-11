@@ -182,10 +182,16 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         // Video streaming
         private const val PREF_SRT_KBPS = "srt_kbps"            // 0 = padrão do preset
         private const val PREF_SRT_IFRAME = "srt_iframe_sec"
-        private const val PREF_SRT_LATENCY = "srt_latency_ms"   // 0 = padrão da biblioteca
-        private val SRT_KBPS_OPTIONS = intArrayOf(0, 1000, 1500, 2000, 3000, 4000, 4500, 6000, 8000)
-        private val SRT_IFRAME_OPTIONS = intArrayOf(1, 2, 3)
-        private val SRT_LATENCY_OPTIONS = intArrayOf(0, 50, 120, 200, 300, 500, 800, 1200, 2000)
+        private const val PREF_SRT_LATENCY = "srt_latency_ms"   // 0 (legado) = SrtParams.DEFAULT_LATENCY_MS
+        private const val PREF_SRT_OVERHEAD = "srt_overhead_pct"
+        private const val PREF_SRT_PAYLOAD = "srt_payload_size"
+        private const val PREF_SRT_MAXBW = "srt_maxbw_kbps"      // 0 = relativo ao bitrate de entrada
+        private val SRT_KBPS_OPTIONS = intArrayOf(0, 1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500, 6000, 8000)
+        private val SRT_IFRAME_OPTIONS = intArrayOf(1, 2, 3, 4)
+        private val SRT_LATENCY_OPTIONS = intArrayOf(120, 200, 300, 500, 800, 1200, 2000)
+        private val SRT_OVERHEAD_OPTIONS = intArrayOf(10, 15, 25, 35, 50, 75, 100)
+        private val SRT_PAYLOAD_OPTIONS = intArrayOf(1316, 1128, 940, 752)   // múltiplos de 188 (MPEG-TS)
+        private val SRT_MAXBW_OPTIONS = intArrayOf(0, 2000, 3000, 4000, 5000, 6000, 8000)
     }
 
     private enum class StreamResolutionPreset(
@@ -1240,7 +1246,10 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             menu.add(0, 8, 4, "Video Bitrate: ${srtKbpsLabel(getSrtKbps())}")
             menu.add(0, 9, 5, "Keyframe Interval: ${getSrtIframeSec()} s")
             menu.add(0, 10, 6, "SRT Latency: ${srtLatencyLabel(getSrtLatencyMs())}")
-            var nextOrder = 7
+            menu.add(0, 11, 7, "SRT Retransmit Overhead: ${getSrtOverheadPct()} %")
+            menu.add(0, 12, 8, "SRT Payload Size: ${getSrtPayloadSize()} B")
+            menu.add(0, 13, 9, "SRT Max Bandwidth: ${srtMaxBwLabel(getSrtMaxBwKbps())}")
+            var nextOrder = 10
             if (shouldAllowMockVideo()) {
                 menu.add(0, 6, nextOrder++, "Mock Video: ${if (isMockVideoEnabled()) "On" else "Off"}")
             }
@@ -1853,15 +1862,24 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
     private fun getSrtKbps() = sharedPreferences.getInt(PREF_SRT_KBPS, 0)
     private fun getSrtIframeSec() = sharedPreferences.getInt(PREF_SRT_IFRAME, 1)
     private fun getSrtLatencyMs() = sharedPreferences.getInt(PREF_SRT_LATENCY, 0)
+        .takeIf { it > 0 } ?: SrtParams.DEFAULT_LATENCY_MS
+    private fun getSrtOverheadPct() = sharedPreferences.getInt(PREF_SRT_OVERHEAD, SrtParams.DEFAULT_OVERHEAD_PCT)
+    private fun getSrtPayloadSize() = sharedPreferences.getInt(PREF_SRT_PAYLOAD, SrtParams.DEFAULT_PAYLOAD_SIZE)
+    private fun getSrtMaxBwKbps() = sharedPreferences.getInt(PREF_SRT_MAXBW, 0)
 
     private fun srtKbpsLabel(v: Int) = if (v == 0) "preset default" else "$v kbps"
-    private fun srtLatencyLabel(v: Int) = if (v == 0) "default" else "$v ms"
+    private fun srtLatencyLabel(v: Int) = "$v ms"
+    private fun srtMaxBwLabel(v: Int) = if (v == 0) "auto (bitrate + overhead)" else "$v kbps"
 
     private fun buildSrtParams() = SrtParams(
         kbps = getSrtKbps().takeIf { it > 0 },
         iframeSec = getSrtIframeSec(),
-        latencyMs = getSrtLatencyMs().takeIf { it > 0 }
+        latencyMs = getSrtLatencyMs(),
+        overheadPct = getSrtOverheadPct(),
+        payloadSize = getSrtPayloadSize(),
+        maxBwKbps = getSrtMaxBwKbps()
     )
+
 
     private fun showSrtChoiceDialog(
         title: String, prefKey: String, options: IntArray, current: Int, label: (Int) -> String
@@ -1890,6 +1908,15 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
     private fun showSrtLatencyDialog() = showSrtChoiceDialog(
         "SRT latency", PREF_SRT_LATENCY, SRT_LATENCY_OPTIONS, getSrtLatencyMs(), ::srtLatencyLabel
     )
+    private fun showSrtOverheadDialog() = showSrtChoiceDialog(
+        "SRT retransmit overhead", PREF_SRT_OVERHEAD, SRT_OVERHEAD_OPTIONS, getSrtOverheadPct()
+    ) { "$it %" }
+    private fun showSrtPayloadDialog() = showSrtChoiceDialog(
+        "SRT payload size", PREF_SRT_PAYLOAD, SRT_PAYLOAD_OPTIONS, getSrtPayloadSize()
+    ) { "$it B (${it / 188} TS)" }
+    private fun showSrtMaxBwDialog() = showSrtChoiceDialog(
+        "SRT max bandwidth", PREF_SRT_MAXBW, SRT_MAXBW_OPTIONS, getSrtMaxBwKbps(), ::srtMaxBwLabel
+    )
 
     // #########################################################################
 
@@ -1914,6 +1941,9 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             8 -> { showSrtBitrateDialog(); true }
             9 -> { showSrtKeyframeDialog(); true }
             10 -> { showSrtLatencyDialog(); true }
+            11 -> { showSrtOverheadDialog(); true }
+            12 -> { showSrtPayloadDialog(); true }
+            13 -> { showSrtMaxBwDialog(); true }
             6 -> {
                 if (!shouldAllowMockVideo()) return true
                 val nextValue = !isMockVideoEnabled()
@@ -2525,6 +2555,38 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
                 if (method == "POST" && uri == "/send/listMedia") {
                     WildBridgeFlightLogger.logCommand(uri, postData)
                     val body: String = Payload.listAllMedia(mediaVM)
+                    val bodyBytes = body.toByteArray()
+                    writer.print("HTTP/1.1 200 OK\r\n")
+                    writer.print("Content-Type: application/json\r\n")
+                    writer.print("Content-Length: ${bodyBytes.size}\r\n")
+                    writer.print("Access-Control-Allow-Origin: *\r\n")
+                    writer.print("\r\n")
+                    writer.print(body)
+                    writer.flush()
+                    clientSocket.close()
+                    return
+                }
+
+                // SRT video, read-only diagnostics (JSON): effective config and sender stats.
+                // Parameters are changed only from the app's settings menu.
+                val path = uri.substringBefore("?")
+                if (path.startsWith("/video/srt")) {
+                    val query = uri.substringAfter("?", "")
+                    val body: String = try {
+                        when {
+                            method == "GET" && path == "/video/srt" ->
+                                (srtStreamer?.effectiveConfig() ?: org.json.JSONObject().put("state", "absent")).toString()
+                            method == "GET" && path == "/video/srt/stats" ->
+                                (srtStreamer?.latestStats() ?: org.json.JSONObject()).toString()
+                            method == "GET" && path == "/video/srt/stats/history" -> {
+                                val n = Regex("(?:^|&)n=(\\d+)").find(query)?.groupValues?.get(1)?.toIntOrNull() ?: 60
+                                (srtStreamer?.statsHistory(n) ?: org.json.JSONArray()).toString()
+                            }
+                            else -> """{"error":"read-only: GET /video/srt, GET /video/srt/stats, GET /video/srt/stats/history?n=60"}"""
+                        }
+                    } catch (e: Exception) {
+                        org.json.JSONObject().put("error", e.message ?: e.javaClass.simpleName).toString()
+                    }
                     val bodyBytes = body.toByteArray()
                     writer.print("HTTP/1.1 200 OK\r\n")
                     writer.print("Content-Type: application/json\r\n")

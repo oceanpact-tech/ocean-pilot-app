@@ -193,6 +193,9 @@ dependencies {
     // WebRTC for drone video streaming (Stream's maintained fork)
     implementation 'io.getstream:stream-webrtc-android:1.1.1'
 
-    // RootEncoder for SRT video streaming (Replaces WebRTC)
+    // RootEncoder: MediaCodec encoder (Surface input) + MPEG-TS packetizer
     implementation 'com.github.pedroSG94.RootEncoder:library:2.8.2'
+    // libsrt 1.5.4 (Haivision) for the SRT transport: real live-mode pacing, retransmission,
+    // too-late drop and sender statistics. 1.9.3 is the newest that builds with compileSdk 35.
+    implementation 'io.github.thibaultbee.srtdroid:srtdroid-core:1.9.3'
 }
