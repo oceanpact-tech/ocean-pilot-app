@@ -24,24 +24,48 @@ Só usa a biblioteca padrão do Python + ffprobe (e adb, se --adb).
 Planos (--plano):
   bancada  1 rodada de 30 s com a config atual, para validar o pipeline.
   teto     4, 6 e 8 Mbps (GOP 1 s, latência 500): o teto de ~4 Mbps é do app ou da rede?
-  matriz   bitrate {2; 2,5; 3; 3,5} x GOP {1, 2, 4} s, latência 500, 3 repetições intercaladas.
-  latencia latência {300, 500, 800} com --kbps/--gop fixos, 3 repetições intercaladas.
+  matriz   bitrate {2; 2,5; 3; 3,5} x GOP {1, 2, 4} s, latência 500, 5 repetições (padrão),
+           cada repetição em ordem sorteada.
+  latencia latência {300, 500, 800} com --kbps/--gop fixos, 3 repetições (padrão), cada
+           repetição em ordem sorteada.
+
+Ordem sorteada: a semente usada é mostrada no início e gravada em sessao.json e na coluna
+"semente" do resultados.csv; --semente N reproduz a mesma ordem. A ordem completa planejada
+fica em ordem_planejada.csv antes da primeira rodada.
+
+Ping paralelo: durante a sessão inteira o script roda "ping -D -i 0.2" para o RC (host do
+--app) e para cada host de --ping (ex.: o IP interno do FortiGate do barco) e grava tudo em
+<saida>/ping.csv. Cada linha do resultados.csv ganha, por host, mediana/P95 do RTT, perda e %
+de amostras acima de --limiar-rtt, mais a coluna "rede" (boa/ruim). A classificação usa o
+primeiro host de --ping (ou o RC, se não houver); sem ping, usa o rx_rtt_p95 do SRT.
+Regra: ruim se P95 do RTT > --limiar-rtt ou perda do ping > 2%.
+
+Resumo por configuração: ao final (também com Ctrl+C) grava <saida>/resumo_por_config.csv
+com as medianas por configuração e imprime dois rankings: com todas as rodadas e só com as
+rodadas de rede boa. Critério do ranking (nesta ordem): menor mediana de congel_tela_300ms,
+maior mediana de fps_real, menor mediana de rx_perda_pct.
+Para recalcular o resumo de uma pasta já medida: --resumir <pasta> (não precisa de --app).
 
 Exemplos:
   python3 srt_test_matrix.py --app http://10.50.20.10:8080 --plano bancada
   python3 srt_test_matrix.py --app http://10.50.20.10:8080 --plano teto --adb
+  python3 srt_test_matrix.py --app http://10.50.20.10:8080 --plano matriz --ping 10.50.20.1
   python3 srt_test_matrix.py --app http://10.50.20.10:8080 --plano latencia --kbps 3000 --gop 2
+  python3 srt_test_matrix.py --resumir test/resultados/srt-matriz-20261214-141604
 """
 import argparse
 import csv
 import datetime as dt
 import json
 import os
+import random
+import re
 import statistics
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 # --------------------------------------------------------------------------------------
@@ -64,19 +88,33 @@ def plano(nome, args):
         return [run(kbps=k) for k in (4000, 6000, 8000, 3000)]
     if nome == "matriz":
         pontos = [run(kbps=k, iframeSec=g) for k in (2000, 2500, 3000, 3500) for g in (1, 2, 4)]
-        return intercalar(pontos, args.reps)
+        return sortear(pontos, args.reps, args.semente)
     if nome == "latencia":
         pontos = [run(kbps=args.kbps, iframeSec=args.gop, latencyMs=l) for l in (300, 500, 800)]
-        return intercalar(pontos, args.reps)
+        return sortear(pontos, args.reps, args.semente)
     sys.exit(f"plano desconhecido: {nome}")
 
 
-def intercalar(pontos, reps):
-    """rep1: A B C ..., rep2: ... C B A, rep3: A B C ... (ordem alternada reduz viés de horário)."""
+def sortear(pontos, reps, semente):
+    """Cada repetição roda todos os pontos uma vez, em ordem sorteada (independente por
+    repetição). Assim uma janela de rede ruim de vários minutos cai em configurações
+    misturadas, e não em um bloco inteiro (ex.: os 3 GOPs de um mesmo bitrate).
+    A semente é gravada, então a mesma ordem pode ser reproduzida com --semente.
+    Evita repetir a mesma configuração na virada de uma repetição para a outra."""
+    rng = random.Random(semente)
     seq = []
-    for i in range(reps):
-        seq.extend(pontos if i % 2 == 0 else list(reversed(pontos)))
+    for rep in range(1, reps + 1):
+        ordem = list(pontos)
+        for _ in range(100):
+            rng.shuffle(ordem)
+            if not seq or len(ordem) == 1 or chave(ordem[0]) != chave(seq[-1]):
+                break
+        seq.extend(dict(p, _rep=rep) for p in ordem)
     return seq
+
+
+def chave(alvo):
+    return tuple(alvo.get(k) for k in BASE)
 
 
 MENU = [  # (chave, item do menu, formatação)
@@ -189,6 +227,168 @@ def esperar_config(app, alvo, timeout=90):
                 return eff, []
         time.sleep(1)
     return ultimo, conferir(ultimo, alvo)
+
+# --------------------------------------------------------------------------------------
+# Ping paralelo (thread por host, sessão inteira)
+# --------------------------------------------------------------------------------------
+
+RE_PING = re.compile(r"^\[(\d+\.\d+)\].*icmp_seq=(\d+).*time=([\d.]+) ms")
+
+
+class Pinger(threading.Thread):
+    """Roda "ping -D -n -i 0.2 <host>" e guarda (hora_envio, seq, rtt_ms) de cada resposta.
+    A hora de envio é estimada como hora_resposta - rtt, para que uma resposta atrasada
+    conte na janela em que o pacote saiu. Perdas são os icmp_seq que nunca responderam."""
+
+    def __init__(self, rotulo, host, escritor, trava):
+        super().__init__(daemon=True)
+        self.rotulo, self.host = rotulo, host
+        self.escritor, self.trava = escritor, trava
+        self.amostras = []  # (t_envio, seq, rtt_ms)
+        self.proc = None
+
+    def run(self):
+        try:
+            self.proc = subprocess.Popen(["ping", "-D", "-n", "-i", "0.2", self.host],
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         text=True, env=dict(os.environ, LC_ALL="C"))
+        except FileNotFoundError:
+            print("AVISO: comando ping não encontrado; ping paralelo desligado.")
+            return
+        for linha in self.proc.stdout:
+            m = RE_PING.match(linha)
+            if not m:
+                continue
+            t_resp, seq, rtt = float(m.group(1)), int(m.group(2)), float(m.group(3))
+            t_env = t_resp - rtt / 1000
+            with self.trava:
+                self.amostras.append((t_env, seq, rtt))
+                self.escritor.writerow([f"{t_env:.3f}", f"{t_resp:.3f}", self.rotulo, self.host, seq, rtt])
+
+    def janela(self, t0, t1):
+        with self.trava:
+            return [a for a in self.amostras if t0 <= a[0] < t1]
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+
+
+def resumo_ping(pingers, t0, t1, limiar):
+    out = {}
+    for p in pingers:
+        am = p.janela(t0, t1)
+        pre = f"ping_{p.rotulo}"
+        if not am:
+            out.update({f"{pre}_rtt_med": None, f"{pre}_rtt_p95": None,
+                        f"{pre}_perda_pct": None, f"{pre}_acima_limiar_pct": None})
+            continue
+        rtts = [a[2] for a in am]
+        seqs = {a[1] for a in am}
+        esperados = max(seqs) - min(seqs) + 1
+        out.update({
+            f"{pre}_rtt_med": r2(statistics.median(rtts)),
+            f"{pre}_rtt_p95": r2(p95(rtts)),
+            f"{pre}_perda_pct": r2(100 * (esperados - len(seqs)) / esperados),
+            f"{pre}_acima_limiar_pct": r2(100 * sum(1 for r in rtts if r > limiar) / len(rtts)),
+        })
+    return out
+
+
+def classificar_rede(linha, ref, limiar):
+    """Devolve (rede, fonte). ref = rótulo do host de referência do ping, ou None."""
+    p95_ref = linha.get(f"ping_{ref}_rtt_p95") if ref else None
+    if p95_ref not in (None, ""):
+        perda = float(linha.get(f"ping_{ref}_perda_pct") or 0)
+        ruim = float(p95_ref) > limiar or perda > 2
+        return ("ruim" if ruim else "boa"), f"ping_{ref}"
+    srt = linha.get("rx_rtt_p95")
+    if srt in (None, ""):
+        return None, None
+    return ("ruim" if float(srt) > limiar else "boa"), "rx_rtt_p95"
+
+# --------------------------------------------------------------------------------------
+# Resumo por configuração
+# --------------------------------------------------------------------------------------
+
+METRICAS = ["congel_tela_300ms", "fps_real", "rx_perda_pct", "maior_parada_s", "rx_rtt_p95",
+            "rx_drop", "tx_drop"]
+
+
+def num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def mediana(vals):
+    vals = [v for v in vals if v is not None]
+    return r2(statistics.median(vals)) if vals else None
+
+
+def resumir(resumo_csv, limiar=200, ref=None):
+    """Lê resultados.csv, agrupa por (kbps, GOP, latência) e grava resumo_por_config.csv.
+    Se o CSV não tiver a coluna "rede" (sessões antigas), classifica pelo rx_rtt_p95."""
+    with open(resumo_csv) as f:
+        linhas = list(csv.DictReader(f))
+    if not linhas:
+        print("resultados.csv vazio; nada a resumir.")
+        return
+    for ln in linhas:
+        if not ln.get("rede"):
+            ln["rede"], ln["rede_fonte"] = classificar_rede(ln, ref, limiar)
+    grupos = {}
+    for ln in linhas:
+        grupos.setdefault((ln.get("kbps"), ln.get("iframeSec"), ln.get("latencyMs")), []).append(ln)
+
+    def med_grupo(lns):
+        return {m: mediana([num(x.get(m)) for x in lns]) for m in METRICAS}
+
+    def ordem(med):
+        inf = float("inf")
+        c, fps, perda = med["congel_tela_300ms"], med["fps_real"], med["rx_perda_pct"]
+        return (inf if c is None else c, inf if fps is None else -fps, inf if perda is None else perda)
+
+    saida = []
+    for (kbps, gop, lat), lns in grupos.items():
+        boas = [x for x in lns if x.get("rede") == "boa"]
+        med_t, med_b = med_grupo(lns), med_grupo(boas)
+        saida.append({"kbps": kbps, "iframeSec": gop, "latencyMs": lat,
+                      "n": len(lns), "n_rede_boa": len(boas),
+                      **{f"{m}_med": med_t[m] for m in METRICAS},
+                      **{f"{m}_med_rede_boa": med_b[m] for m in METRICAS},
+                      "_ord_t": ordem(med_t), "_ord_b": ordem(med_b)})
+
+    for tipo, campo, sufixo in (("todas as rodadas", "_ord_t", "_med"),
+                                ("só rodadas de rede boa", "_ord_b", "_med_rede_boa")):
+        saida.sort(key=lambda s: s[campo])
+        for pos, s in enumerate(saida, 1):
+            s["pos_todas" if campo == "_ord_t" else "pos_rede_boa"] = pos
+        print(f"\nRanking por configuração ({tipo}); medianas:")
+        print(f"  {'pos':>3} {'kbps':>5} {'GOP':>3} {'lat':>4} {'n':>2} {'boa':>3} "
+              f"{'congel':>6} {'fps':>6} {'perda%':>6} {'parada_s':>8} {'rtt_p95':>7}")
+        for s in saida:
+            print(f"  {s['pos_todas' if campo == '_ord_t' else 'pos_rede_boa']:>3} {s['kbps']:>5} "
+                  f"{s['iframeSec']:>3} {s['latencyMs']:>4} {s['n']:>2} {s['n_rede_boa']:>3} "
+                  f"{fmt_num(s['congel_tela_300ms' + sufixo]):>6} {fmt_num(s['fps_real' + sufixo]):>6} "
+                  f"{fmt_num(s['rx_perda_pct' + sufixo]):>6} {fmt_num(s['maior_parada_s' + sufixo]):>8} "
+                  f"{fmt_num(s['rx_rtt_p95' + sufixo]):>7}")
+
+    saida.sort(key=lambda s: s["_ord_t"])
+    for s in saida:
+        del s["_ord_t"], s["_ord_b"]
+    destino = os.path.join(os.path.dirname(os.path.abspath(resumo_csv)), "resumo_por_config.csv")
+    salvar_csv(destino, saida)
+    ruins = sum(1 for x in linhas if x.get("rede") == "ruim")
+    fontes = sorted({x.get("rede_fonte") for x in linhas if x.get("rede_fonte")})
+    print(f"\nRodadas com rede ruim: {ruins}/{len(linhas)} (fonte: {', '.join(fontes) or '-'}, "
+          f"limiar {limiar} ms)")
+    print(f"Resumo por configuração: {destino}")
+
+
+def fmt_num(v):
+    return "-" if v is None else f"{v:g}"
 
 # --------------------------------------------------------------------------------------
 # ffprobe (thread)
@@ -369,11 +569,23 @@ def r2(v):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--app", required=True, help="URL do app no RC, ex.: http://10.50.20.10:8080")
+    ap.add_argument("--app", help="URL do app no RC, ex.: http://10.50.20.10:8080")
     ap.add_argument("--plano", default="bancada", choices=["bancada", "teto", "matriz", "latencia"])
     ap.add_argument("--duracao", type=int, default=120, help="segundos por rodada (bancada: 30)")
     ap.add_argument("--aquecimento", type=int, default=10, help="segundos após conectar antes de medir")
-    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--reps", type=int, default=None,
+                    help="repetições por configuração (padrão: matriz 5, latencia 3)")
+    ap.add_argument("--semente", type=int, default=None,
+                    help="semente do sorteio da ordem (padrão: sorteada e mostrada no início)")
+    ap.add_argument("--ping", action="append", default=[], metavar="HOST",
+                    help="host extra para o ping paralelo (repetível), ex.: IP interno do "
+                         "FortiGate do barco. O RC é sempre pingado. O primeiro --ping é a "
+                         "referência da coluna 'rede'.")
+    ap.add_argument("--sem-ping", action="store_true", help="desliga o ping paralelo")
+    ap.add_argument("--limiar-rtt", type=float, default=200,
+                    help="ms; rodada com P95 do RTT acima disso é 'rede ruim' (padrão 200)")
+    ap.add_argument("--resumir", metavar="PASTA",
+                    help="só recalcula resumo_por_config.csv a partir de PASTA/resultados.csv")
     ap.add_argument("--kbps", type=int, default=3000, help="plano latencia")
     ap.add_argument("--gop", type=int, default=2, help="plano latencia")
     ap.add_argument("--path", default="drone_1")
@@ -385,8 +597,17 @@ def main():
     ap.add_argument("--manual", action="store_true",
                     help="não enviar parâmetros ao app; pedir para configurar pelo menu")
     args = ap.parse_args()
+    if args.resumir:
+        resumir(os.path.join(args.resumir, "resultados.csv"), args.limiar_rtt)
+        return
+    if not args.app:
+        ap.error("--app é obrigatório (exceto com --resumir)")
     if args.plano == "bancada" and args.duracao == 120:
         args.duracao = 30
+    if args.reps is None:
+        args.reps = 5 if args.plano == "matriz" else 3
+    if args.semente is None:
+        args.semente = random.SystemRandom().randrange(1_000_000)
 
     if args.saida:
         saida = args.saida
@@ -416,6 +637,39 @@ def main():
                                   stderr=subprocess.DEVNULL)
 
     rodadas = plano(args.plano, args)
+    sorteado = args.plano in ("matriz", "latencia")
+    if sorteado:
+        print(f"Ordem sorteada: semente {args.semente}, {args.reps} repetições, "
+              f"{len(rodadas)} rodadas (~{len(rodadas) * (args.duracao + args.aquecimento + 15) / 60:.0f} min)")
+        salvar_csv(os.path.join(saida, "ordem_planejada.csv"),
+                   [{"rodada": i, "rep": a["_rep"], **{k: a[k] for k in BASE}}
+                    for i, a in enumerate(rodadas, 1)])
+    with open(os.path.join(saida, "sessao.json"), "w") as f:
+        json.dump({"inicio": dt.datetime.now().isoformat(timespec="seconds"), "argv": sys.argv,
+                   **{k: v for k, v in vars(args).items()}}, f, indent=2)
+
+    # Ping paralelo durante a sessão inteira
+    pingers = []
+    ref_ping = None
+    ping_arq = None
+    if not args.sem_ping:
+        rc_host = urllib.parse.urlparse(args.app).hostname
+        alvos_ping = [("rc", rc_host)] + [(re.sub(r"\W", "_", h), h) for h in args.ping]
+        ref_ping = alvos_ping[1][0] if len(alvos_ping) > 1 else "rc"
+        ping_arq = open(os.path.join(saida, "ping.csv"), "w", newline="", buffering=1)
+        escritor = csv.writer(ping_arq)
+        escritor.writerow(["t_envio", "t_resposta", "rotulo", "host", "icmp_seq", "rtt_ms"])
+        trava = threading.Lock()
+        for rot, h in alvos_ping:
+            p = Pinger(rot, h, escritor, trava)
+            p.start()
+            pingers.append(p)
+        print("Ping paralelo: " + ", ".join(f"{h} (ping_{rot})" for rot, h in alvos_ping)
+              + f"; referência da coluna 'rede': ping_{ref_ping}")
+        time.sleep(2)
+        if not any(p.amostras for p in pingers):
+            print("AVISO: nenhuma resposta de ping em 2 s; confira os hosts (seguindo assim mesmo).")
+
     resumo_csv = os.path.join(saida, "resultados.csv")
     linhas = []
     contagem = {}
@@ -454,22 +708,41 @@ def main():
 
             nome = (eff or {}).get("runName") or f"rodada{i}"
             contagem[nome] = contagem.get(nome, 0) + 1
-            pasta_nome = f"{i:02d}_{nome}_r{contagem[nome]}"
+            rep = alvo.get("_rep", contagem[nome])
+            pasta_nome = f"{i:02d}_{nome}_r{rep}"
+            inicio = dt.datetime.now().isoformat(timespec="seconds")
+            t0 = time.time()
             r = medir(args, os.path.join(saida, pasta_nome), eff)
-            linha = {"rodada": i, "nome": pasta_nome, "inicio": dt.datetime.now().isoformat(timespec="seconds"),
-                     **{k: alvo.get(k) for k in BASE}, "lat_negociada": lat, **r}
+            t1 = time.time()
+            linha = {"rodada": i, "rep": rep, "semente": args.semente if sorteado else None,
+                     "nome": pasta_nome, "inicio": inicio, "fim": dt.datetime.now().isoformat(timespec="seconds"),
+                     **{k: alvo.get(k) for k in BASE}, "lat_negociada": lat, **r,
+                     **resumo_ping(pingers, t0, t1, args.limiar_rtt)}
+            linha["rede"], linha["rede_fonte"] = classificar_rede(linha, ref_ping, args.limiar_rtt)
             linhas.append(linha)
             salvar_csv(resumo_csv, linhas)
             print(f"  fps={r['fps_real']} congel={r['congel_tela_300ms']} rx={r['rx_mbps']}Mbps "
                   f"rtt_p95={r['rx_rtt_p95']} perda={r['rx_perda_pct']}% | enc={r['enc_kbps']}kbps "
                   f"tx_drop={r['tx_drop']} retrans={r['tx_retrans']} fila_desc={r['fila_descartes']}")
+            if pingers:
+                print("  ping: " + "  ".join(
+                    f"{p.rotulo} p95={linha.get(f'ping_{p.rotulo}_rtt_p95')}ms "
+                    f"perda={linha.get(f'ping_{p.rotulo}_perda_pct')}%" for p in pingers)
+                    + f"  -> rede {linha['rede']}")
     except KeyboardInterrupt:
         print("\nInterrompido; o que já foi medido está salvo.")
     finally:
         if logcat:
             logcat.terminate()
+        for p in pingers:
+            p.stop()
+        if ping_arq:
+            time.sleep(0.5)
+            ping_arq.close()
 
-    print(f"\nPronto. Resumo: {os.path.abspath(resumo_csv)}")
+    print(f"\nPronto. Resultados por rodada: {os.path.abspath(resumo_csv)}")
+    if linhas and args.plano != "bancada":
+        resumir(resumo_csv, args.limiar_rtt, ref_ping)
 
 
 if __name__ == "__main__":
