@@ -192,6 +192,10 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         private val SRT_OVERHEAD_OPTIONS = intArrayOf(10, 15, 25, 35, 50, 75, 100)
         private val SRT_PAYLOAD_OPTIONS = intArrayOf(1316, 1128, 940, 752)   // múltiplos de 188 (MPEG-TS)
         private val SRT_MAXBW_OPTIONS = intArrayOf(0, 2000, 3000, 4000, 5000, 6000, 8000)
+        private const val PREF_SRT_ADAPTIVE = "srt_adaptive"       // 0 = off, 1 = on
+        private const val PREF_SRT_ADAPT_MIN = "srt_adapt_min_kbps"
+        private val SRT_ADAPTIVE_OPTIONS = intArrayOf(0, 1)
+        private val SRT_ADAPT_MIN_OPTIONS = intArrayOf(800, 1000, 1200, 1500, 2000)
     }
 
     private enum class StreamResolutionPreset(
@@ -1249,7 +1253,9 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             menu.add(0, 11, 7, "SRT Retransmit Overhead: ${getSrtOverheadPct()} %")
             menu.add(0, 12, 8, "SRT Payload Size: ${getSrtPayloadSize()} B")
             menu.add(0, 13, 9, "SRT Max Bandwidth: ${srtMaxBwLabel(getSrtMaxBwKbps())}")
-            var nextOrder = 10
+            menu.add(0, 14, 10, "Adaptive Bitrate: ${srtAdaptiveLabel(getSrtAdaptive())}")
+            menu.add(0, 15, 11, "Adaptive Min Bitrate: ${getSrtAdaptMinKbps()} kbps")
+            var nextOrder = 12
             if (shouldAllowMockVideo()) {
                 menu.add(0, 6, nextOrder++, "Mock Video: ${if (isMockVideoEnabled()) "On" else "Off"}")
             }
@@ -1866,10 +1872,13 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
     private fun getSrtOverheadPct() = sharedPreferences.getInt(PREF_SRT_OVERHEAD, SrtParams.DEFAULT_OVERHEAD_PCT)
     private fun getSrtPayloadSize() = sharedPreferences.getInt(PREF_SRT_PAYLOAD, SrtParams.DEFAULT_PAYLOAD_SIZE)
     private fun getSrtMaxBwKbps() = sharedPreferences.getInt(PREF_SRT_MAXBW, 0)
+    private fun getSrtAdaptive() = sharedPreferences.getInt(PREF_SRT_ADAPTIVE, 0)
+    private fun getSrtAdaptMinKbps() = sharedPreferences.getInt(PREF_SRT_ADAPT_MIN, SrtParams.DEFAULT_ADAPT_MIN_KBPS)
 
     private fun srtKbpsLabel(v: Int) = if (v == 0) "preset default" else "$v kbps"
     private fun srtLatencyLabel(v: Int) = "$v ms"
     private fun srtMaxBwLabel(v: Int) = if (v == 0) "auto (bitrate + overhead)" else "$v kbps"
+    private fun srtAdaptiveLabel(v: Int) = if (v == 1) "On" else "Off"
 
     private fun buildSrtParams() = SrtParams(
         kbps = getSrtKbps().takeIf { it > 0 },
@@ -1877,14 +1886,17 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         latencyMs = getSrtLatencyMs(),
         overheadPct = getSrtOverheadPct(),
         payloadSize = getSrtPayloadSize(),
-        maxBwKbps = getSrtMaxBwKbps()
+        maxBwKbps = getSrtMaxBwKbps(),
+        adaptive = getSrtAdaptive() == 1,
+        adaptMinKbps = getSrtAdaptMinKbps()
     )
 
     private class SrtHttpField(val key: String, val pref: String, val options: IntArray, val current: () -> Int)
 
     /**
      * POST /video/srt/config, body e.g. {"kbps":3000,"iframeSec":2,"latencyMs":500}. Any subset of
-     * kbps, iframeSec, latencyMs, overheadPct, payloadSize, maxBwKbps; each must be one of the
+     * kbps, iframeSec, latencyMs, overheadPct, payloadSize, maxBwKbps, adaptive (0/1),
+     * adaptMinKbps; each must be one of the
      * values the settings menu offers. Saves them like the menu does and restarts the stream only
      * if something changed. Refused while the motors are on: the restart blanks the pilot's video.
      */
@@ -1904,7 +1916,9 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             SrtHttpField("latencyMs", PREF_SRT_LATENCY, SRT_LATENCY_OPTIONS, ::getSrtLatencyMs),
             SrtHttpField("overheadPct", PREF_SRT_OVERHEAD, SRT_OVERHEAD_OPTIONS, ::getSrtOverheadPct),
             SrtHttpField("payloadSize", PREF_SRT_PAYLOAD, SRT_PAYLOAD_OPTIONS, ::getSrtPayloadSize),
-            SrtHttpField("maxBwKbps", PREF_SRT_MAXBW, SRT_MAXBW_OPTIONS, ::getSrtMaxBwKbps)
+            SrtHttpField("maxBwKbps", PREF_SRT_MAXBW, SRT_MAXBW_OPTIONS, ::getSrtMaxBwKbps),
+            SrtHttpField("adaptive", PREF_SRT_ADAPTIVE, SRT_ADAPTIVE_OPTIONS, ::getSrtAdaptive),
+            SrtHttpField("adaptMinKbps", PREF_SRT_ADAPT_MIN, SRT_ADAPT_MIN_OPTIONS, ::getSrtAdaptMinKbps)
         )
         val unknown = json.keys().asSequence().filter { k -> fields.none { it.key == k } }.toList()
         if (unknown.isNotEmpty()) return error("unknown keys: $unknown (accepted: ${fields.map { it.key }})")
@@ -1934,6 +1948,24 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             .put("changed", org.json.JSONObject().apply { changed.forEach { (f, v) -> put(f.key, v) } })
     }
 
+
+    /**
+     * POST /video/srt/bitrate, body {"kbps":1500}: test hook that changes the encoder bitrate on
+     * the fly, without restarting the stream, to measure how fast the encoder follows. Not saved;
+     * the next restart goes back to the configured bitrate. Refused while adaptive bitrate is on.
+     */
+    private fun setSrtBitrateFromHttp(body: String): org.json.JSONObject {
+        fun error(msg: String) = org.json.JSONObject().put("error", msg)
+        val kbps = try {
+            org.json.JSONObject(body.ifBlank { "{}" }).getInt("kbps")
+        } catch (e: Exception) {
+            return error("body must be {\"kbps\": <int>}: ${e.message}")
+        }
+        val streamer = srtStreamer ?: return error("no SRT streamer")
+        streamer.setBitrateNow(kbps)?.let { return error(it) }
+        Log.i(TAG, "SRT bitrate via HTTP: $kbps kbps")
+        return org.json.JSONObject().put("ok", true).put("kbps", kbps)
+    }
 
     private fun showSrtChoiceDialog(
         title: String, prefKey: String, options: IntArray, current: Int, label: (Int) -> String
@@ -1971,6 +2003,12 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
     private fun showSrtMaxBwDialog() = showSrtChoiceDialog(
         "SRT max bandwidth", PREF_SRT_MAXBW, SRT_MAXBW_OPTIONS, getSrtMaxBwKbps(), ::srtMaxBwLabel
     )
+    private fun showSrtAdaptiveDialog() = showSrtChoiceDialog(
+        "Adaptive bitrate", PREF_SRT_ADAPTIVE, SRT_ADAPTIVE_OPTIONS, getSrtAdaptive(), ::srtAdaptiveLabel
+    )
+    private fun showSrtAdaptMinDialog() = showSrtChoiceDialog(
+        "Adaptive minimum bitrate", PREF_SRT_ADAPT_MIN, SRT_ADAPT_MIN_OPTIONS, getSrtAdaptMinKbps()
+    ) { "$it kbps" }
 
     // #########################################################################
 
@@ -1998,6 +2036,8 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             11 -> { showSrtOverheadDialog(); true }
             12 -> { showSrtPayloadDialog(); true }
             13 -> { showSrtMaxBwDialog(); true }
+            14 -> { showSrtAdaptiveDialog(); true }
+            15 -> { showSrtAdaptMinDialog(); true }
             6 -> {
                 if (!shouldAllowMockVideo()) return true
                 val nextValue = !isMockVideoEnabled()
@@ -2639,7 +2679,9 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
                             }
                             method == "POST" && path == "/video/srt/config" ->
                                 applySrtConfigFromHttp(postData).toString()
-                            else -> """{"error":"use GET /video/srt, GET /video/srt/stats, GET /video/srt/stats/history?n=60, POST /video/srt/config"}"""
+                            method == "POST" && path == "/video/srt/bitrate" ->
+                                setSrtBitrateFromHttp(postData).toString()
+                            else -> """{"error":"use GET /video/srt, GET /video/srt/stats, GET /video/srt/stats/history?n=60, POST /video/srt/config, POST /video/srt/bitrate"}"""
                         }
                     } catch (e: Exception) {
                         org.json.JSONObject().put("error", e.message ?: e.javaClass.simpleName).toString()

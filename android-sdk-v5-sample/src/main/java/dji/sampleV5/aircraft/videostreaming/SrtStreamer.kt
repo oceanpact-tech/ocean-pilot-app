@@ -52,13 +52,130 @@ data class SrtParams(
     /** SRTO_PAYLOADSIZE in bytes. Must be a multiple of 188 (MPEG-TS): 1316, 1128, 940... */
     val payloadSize: Int = DEFAULT_PAYLOAD_SIZE,
     /** Absolute SRTO_MAXBW in kbps. 0 = relative: max(estimated input, encoder bitrate) x (1 + overhead). */
-    val maxBwKbps: Int = 0
+    val maxBwKbps: Int = 0,
+    /** Lower the encoder bitrate while the sender queue builds up (see [BitrateAdapter]). */
+    val adaptive: Boolean = false,
+    /** Floor for the adaptive bitrate, in kbps. The ceiling is the configured bitrate. */
+    val adaptMinKbps: Int = DEFAULT_ADAPT_MIN_KBPS
 ) {
     companion object {
         const val DEFAULT_LATENCY_MS = 500
         const val DEFAULT_IFRAME_SEC = 1
         const val DEFAULT_OVERHEAD_PCT = 25
         const val DEFAULT_PAYLOAD_SIZE = 1316
+        const val DEFAULT_ADAPT_MIN_KBPS = 1200
+    }
+}
+
+/**
+ * Delay-based bitrate control for a link whose capacity drops for a few seconds at a time
+ * (Starlink episodes): when the link drains slower than the encoder fills it, the age of the
+ * oldest unacknowledged packet (libsrt msSndBuf) grows above the path RTT. Past the SRT latency
+ * those packets expire and the picture freezes. Cutting the encoder bitrate below the reduced
+ * capacity lets the queue drain; the picture gets softer instead of freezing.
+ *
+ *  queue = msSndBuf - (minimum RTT over the last [BASE_RTT_WINDOW_MS])
+ *  - queue > [HIGH_QUEUE_MS] for [HIGH_SAMPLES] consecutive samples: target *= [DECREASE_FACTOR],
+ *    at most every [DECREASE_COOLDOWN_MS], never below the floor;
+ *  - queue < [LOW_QUEUE_MS] for [RECOVER_AFTER_LOW_MS], and [HOLD_AFTER_DECREASE_MS] after the
+ *    last decrease: target += [INCREASE_STEP] x ceiling, at most every [INCREASE_PERIOD_MS].
+ *
+ * Thresholds come from tests 06-09: in normal operation msSndBuf has p50 46 ms / p90 74 ms over
+ * an RTT of ~45 ms; 85 % of the frozen time happened with msSndBuf above 60 % of the latency.
+ * Replaying those recordings through this logic (1 Hz), it was already reduced within 2 s of the
+ * first freeze in 92 % of the episodes, at a cost of ~6 % of the average bitrate in clean runs.
+ * [update] runs only on the adapter thread; the public fields are read by the 1 Hz stats tick.
+ */
+class BitrateAdapter(private val floorBps: Int, private val ceilingBps: Int) {
+    @Volatile var targetBps = ceilingBps
+        private set
+    @Volatile var baseRttMs = 0.0
+        private set
+    @Volatile var queueMs = 0.0
+        private set
+    @Volatile var decreases = 0L
+        private set
+    @Volatile var increases = 0L
+        private set
+    @Volatile var state = "steady"
+        private set
+
+    private val rttWindow = ArrayDeque<Pair<Long, Double>>()
+    private var lastDecreaseMs = Long.MIN_VALUE / 2
+    private var lastIncreaseMs = Long.MIN_VALUE / 2
+    private var lowSinceMs = -1L
+    private var highCount = 0
+
+    /** Feeds one sample; returns the new target bitrate if it changed, else null. */
+    fun update(nowMs: Long, rttMs: Double, sndBufMs: Double): Int? {
+        if (rttMs > 0) {
+            rttWindow.addLast(nowMs to rttMs)
+            while (rttWindow.isNotEmpty() && nowMs - rttWindow.first().first > BASE_RTT_WINDOW_MS) {
+                rttWindow.removeFirst()
+            }
+        }
+        if (rttWindow.isEmpty()) return null
+        baseRttMs = rttWindow.minOf { it.second }
+        queueMs = (sndBufMs - baseRttMs).coerceAtLeast(0.0)
+
+        if (queueMs > HIGH_QUEUE_MS) {
+            lowSinceMs = -1L
+            highCount++
+            state = "congested"
+            if (highCount >= HIGH_SAMPLES &&
+                nowMs - lastDecreaseMs >= DECREASE_COOLDOWN_MS && targetBps > floorBps) {
+                lastDecreaseMs = nowMs
+                decreases++
+                return setTarget((targetBps * DECREASE_FACTOR).toInt())
+            }
+            return null
+        }
+        highCount = 0
+        if (queueMs < LOW_QUEUE_MS) {
+            if (lowSinceMs < 0) lowSinceMs = nowMs
+        } else {
+            lowSinceMs = -1L
+        }
+        val canIncrease = targetBps < ceilingBps &&
+                lowSinceMs >= 0 && nowMs - lowSinceMs >= RECOVER_AFTER_LOW_MS &&
+                nowMs - lastDecreaseMs >= HOLD_AFTER_DECREASE_MS &&
+                nowMs - lastIncreaseMs >= INCREASE_PERIOD_MS
+        state = when {
+            canIncrease -> "recovering"
+            targetBps < ceilingBps -> "holding"
+            else -> "steady"
+        }
+        if (canIncrease) {
+            lastIncreaseMs = nowMs
+            increases++
+            return setTarget(targetBps + (ceilingBps * INCREASE_STEP).toInt())
+        }
+        return null
+    }
+
+    private fun setTarget(bps: Int): Int? {
+        // Round to 50 kbps so logs and CSVs stay readable.
+        val rounded = (bps.coerceIn(floorBps, ceilingBps) / 50_000) * 50_000
+        val next = rounded.coerceIn(floorBps, ceilingBps)
+        if (next == targetBps) return null
+        targetBps = next
+        return next
+    }
+
+    companion object {
+        const val SAMPLE_PERIOD_MS = 200L
+        const val BASE_RTT_WINDOW_MS = 30_000L
+        const val HIGH_QUEUE_MS = 100.0
+        const val HIGH_SAMPLES = 2
+        const val LOW_QUEUE_MS = 30.0
+        const val DECREASE_FACTOR = 0.6
+        const val DECREASE_COOLDOWN_MS = 600L
+        const val RECOVER_AFTER_LOW_MS = 2_000L
+        const val HOLD_AFTER_DECREASE_MS = 3_000L
+        const val INCREASE_PERIOD_MS = 1_000L
+        const val INCREASE_STEP = 0.15
+        /** No decisions right after connecting: the first queue samples include the handshake burst. */
+        const val WARMUP_MS = 3_000L
     }
 }
 
@@ -119,6 +236,44 @@ class SrtStreamer(@Suppress("unused") private val context: Context) {
         // encoder -> sender queue (~1 s of video). Full = network can't keep up.
         val queue = ArrayBlockingQueue<MediaFrame>(fps.coerceAtLeast(10))
         var senderThread: Thread? = null
+
+        // Bitrate currently asked of the encoder. Starts at [bitrateBps] (the ceiling) and only
+        // moves through [setEncoderBitrate] (adaptive control or POST /video/srt/bitrate).
+        @Volatile var targetBps = bitrateBps
+        val bitrateChanges = AtomicLong()
+        @Volatile var adapter: BitrateAdapter? = null
+        var adapterThread: Thread? = null
+
+        /** Any thread. Changes the encoder bitrate on the fly (no restart, no new keyframe). */
+        fun setEncoderBitrate(bps: Int, reason: String) {
+            if (!alive || bps == targetBps) return
+            val old = targetBps
+            targetBps = bps
+            bitrateChanges.incrementAndGet()
+            runCatching { encoder.setVideoBitrateOnFly(bps) }
+                .onFailure { Log.e(TAG, "setVideoBitrateOnFly($bps) failed: ${it.message}") }
+            Log.i(TAG, "BITRATE ${old / 1000} -> ${bps / 1000} kbps ($reason)")
+        }
+
+        /** Runs on [adapterThread]: samples the sender queue at 5 Hz and drives [adapter]. */
+        fun adapterLoop(sock: SrtSocket, a: BitrateAdapter) {
+            val start = SystemClock.elapsedRealtime()
+            while (alive && connected) {
+                try {
+                    Thread.sleep(BitrateAdapter.SAMPLE_PERIOD_MS)
+                } catch (_: InterruptedException) {
+                    return
+                }
+                val st = runCatching { sock.bstats(false) }.getOrNull() ?: continue
+                val now = SystemClock.elapsedRealtime()
+                if (now - start < BitrateAdapter.WARMUP_MS) continue
+                val next = a.update(now, st.msRTT, st.msSndBuf.toDouble())
+                if (next != null) {
+                    setEncoderBitrate(next, "adaptive ${a.state} queue=${"%.0f".format(a.queueMs)}ms " +
+                            "baseRtt=${"%.0f".format(a.baseRttMs)}ms")
+                }
+            }
+        }
 
         // Encoder counters (codec thread writes, stats tick reads)
         val encFrames = AtomicLong()
@@ -407,7 +562,29 @@ class SrtStreamer(@Suppress("unused") private val context: Context) {
             start()
         }
         runCatching { s.encoder.requestKeyframe() }
+        if (s.p.adaptive) {
+            val floor = (s.p.adaptMinKbps * 1000).coerceAtMost(s.bitrateBps)
+            val a = BitrateAdapter(floor, s.bitrateBps)
+            s.adapter = a
+            s.adapterThread = Thread({ s.adapterLoop(sock, a) }, "srt-bitrate-adapter").apply { start() }
+            Log.i(TAG, "ADAPTIVE bitrate on: ${floor / 1000}..${s.bitrateBps / 1000} kbps")
+        }
         connectedAtMs = SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * Test hook (POST /video/srt/bitrate): sets the encoder bitrate now, without restarting the
+     * stream, to measure how fast the encoder follows. Refused while adaptive control is on (the
+     * controller would override it) and above the configured bitrate (the SRT pacing, MININPUTBW,
+     * was sized for it). Returns null on success, else the reason.
+     */
+    fun setBitrateNow(kbps: Int): String? {
+        val s = session ?: return "no stream"
+        if (!s.connected) return "not connected"
+        if (s.adapter != null) return "adaptive bitrate is on"
+        if (kbps < 300 || kbps * 1000 > s.bitrateBps) return "kbps must be 300..${s.bitrateBps / 1000}"
+        s.setEncoderBitrate(kbps * 1000, "manual (HTTP)")
+        return null
     }
 
     private fun closeSession() {
@@ -424,6 +601,7 @@ class SrtStreamer(@Suppress("unused") private val context: Context) {
         val sock = s.socket
         s.socket = null
         val sender = s.senderThread
+        s.adapterThread?.interrupt()
         Thread({
             runCatching { sender?.join(500) }
             runCatching { sock?.close() }
@@ -475,7 +653,11 @@ class SrtStreamer(@Suppress("unused") private val context: Context) {
                 .put("avgFrameBytes", if (dFrames > 0) dBytes / dFrames else 0)
                 .put("queue", s.queue.size)
                 .put("queueDrops", dDrops)
-                .put("framesSent", dSent))
+                .put("framesSent", dSent)
+                .put("configuredKbps", s.bitrateBps / 1000)
+                .put("targetKbps", s.targetBps / 1000)
+                .put("bitrateChanges", s.bitrateChanges.get()))
+            .put("adapt", adaptJson(s))
             .put("srt", JSONObject()
                 .put("mbpsSendRate", st.mbpsSendRate)
                 .put("msRTT", st.msRTT)
@@ -502,7 +684,7 @@ class SrtStreamer(@Suppress("unused") private val context: Context) {
             while (history.size > 600) history.removeFirst()
         }
 
-        Log.i(TAG, "STATS enc_fps=$dFrames enc_kbps=${dBytes * 8 / 1000} maxFrame=$maxFrame q=${s.queue.size} qDrop=$dDrops | " +
+        Log.i(TAG, "STATS enc_fps=$dFrames enc_kbps=${dBytes * 8 / 1000} target=${s.targetBps / 1000} maxFrame=$maxFrame q=${s.queue.size} qDrop=$dDrops | " +
                 "srt rate=${"%.2f".format(st.mbpsSendRate)}Mbps rtt=${"%.0f".format(st.msRTT)}ms bw=${"%.1f".format(st.mbpsBandwidth)} " +
                 "maxbw=${"%.2f".format(st.mbpsMaxBW)} sent=${st.pktSent} retrans=${st.pktRetrans} loss=${st.pktSndLoss} " +
                 "drop=${st.pktSndDrop} flight=${st.pktFlightSize} sndbuf=${st.msSndBuf}ms lat=${st.msSndTsbPdDelay}ms")
@@ -513,13 +695,26 @@ class SrtStreamer(@Suppress("unused") private val context: Context) {
         .put("kbps", s.bitrateBps / 1000).put("iframeSec", s.p.iframeSec)
         .put("latencyMs", s.p.latencyMs).put("overheadPct", s.p.overheadPct)
         .put("payloadSize", s.p.payloadSize).put("maxBwKbps", s.p.maxBwKbps)
+        .put("adaptive", if (s.p.adaptive) 1 else 0).put("adaptMinKbps", s.p.adaptMinKbps)
+
+    private fun adaptJson(s: Session): JSONObject {
+        val a = s.adapter ?: return JSONObject().put("enabled", 0)
+        return JSONObject()
+            .put("enabled", 1)
+            .put("state", a.state)
+            .put("queueMs", Math.round(a.queueMs))
+            .put("baseRttMs", Math.round(a.baseRttMs))
+            .put("decreases", a.decreases)
+            .put("increases", a.increases)
+    }
 
     private fun effectiveJson(s: Session, sock: SrtSocket, host: String, port: Int, streamId: String): JSONObject {
         fun flag(o: SockOpt): Any? = runCatching { sock.getSockFlag(o) }.getOrNull()
         val lat = s.negotiatedLatencyMs ?: (flag(SockOpt.PEERLATENCY) as? Int)
         val payload = flag(SockOpt.PAYLOADSIZE) ?: s.p.payloadSize
         val oh = flag(SockOpt.OHEADBW) ?: s.p.overheadPct
-        val runName = "${s.height}p${s.fps}_${s.bitrateBps / 1000}k_gop${s.p.iframeSec}s_lat${lat}ms_oh${oh}_pl$payload"
+        val adapt = if (s.p.adaptive) "_adapt${s.p.adaptMinKbps}" else ""
+        val runName = "${s.height}p${s.fps}_${s.bitrateBps / 1000}k_gop${s.p.iframeSec}s_lat${lat}ms_oh${oh}_pl$payload$adapt"
         val v = runCatching { Srt.version }.getOrDefault(0)
         return JSONObject()
             .put("state", "connected")
@@ -531,7 +726,9 @@ class SrtStreamer(@Suppress("unused") private val context: Context) {
             .put("encoder", JSONObject()
                 .put("width", s.width).put("height", s.height).put("fps", s.fps)
                 .put("kbps", s.bitrateBps / 1000).put("iframeSec", s.p.iframeSec)
-                .put("rateControl", "CBR if supported by the codec (RootEncoder), see logcat 'VideoEncoder'"))
+                .put("rateControl", "CBR if supported by the codec (RootEncoder), see logcat 'VideoEncoder'")
+                .put("adaptive", if (s.p.adaptive) 1 else 0)
+                .put("adaptMinKbps", if (s.p.adaptive) (s.p.adaptMinKbps * 1000).coerceAtMost(s.bitrateBps) / 1000 else JSONObject.NULL))
             .put("srt", JSONObject()
                 .put("latencyRequestedMs", s.p.latencyMs)
                 .put("latencyNegotiatedMs", lat ?: JSONObject.NULL)

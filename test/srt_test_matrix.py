@@ -28,6 +28,9 @@ Planos (--plano):
            cada repetição em ordem sorteada.
   latencia latência {300, 500, 800} com --kbps/--gop fixos, 3 repetições (padrão), cada
            repetição em ordem sorteada.
+  adaptativo bitrate adaptativo {desligado, ligado} x latência {300, 500}, com --kbps/--gop
+           fixos e piso --adapt-min, 3 repetições (padrão) em ordem sorteada. Requer o app com
+           bitrate adaptativo (campos adaptive/adaptMinKbps em /video/srt/config).
 
 Ordem sorteada: a semente usada é mostrada no início e gravada em sessao.json e na coluna
 "semente" do resultados.csv; --semente N reproduz a mesma ordem. A ordem completa planejada
@@ -51,6 +54,7 @@ Exemplos:
   python3 srt_test_matrix.py --app http://10.50.20.10:8080 --plano teto --adb
   python3 srt_test_matrix.py --app http://10.50.20.10:8080 --plano matriz --ping 10.50.20.1
   python3 srt_test_matrix.py --app http://10.50.20.10:8080 --plano latencia --kbps 3000 --gop 2
+  python3 srt_test_matrix.py --app http://10.50.20.10:8080 --plano adaptativo --kbps 3000 --gop 1 --ping 10.50.20.1
   python3 srt_test_matrix.py --resumir test/resultados/srt-matriz-20261214-141604
 """
 import argparse
@@ -73,7 +77,7 @@ import urllib.request
 # --------------------------------------------------------------------------------------
 
 BASE = {"kbps": 3000, "iframeSec": 1, "latencyMs": 500, "overheadPct": 25,
-        "payloadSize": 1316, "maxBwKbps": 0}
+        "payloadSize": 1316, "maxBwKbps": 0, "adaptive": 0, "adaptMinKbps": 1200}
 
 
 def plano(nome, args):
@@ -91,6 +95,11 @@ def plano(nome, args):
         return sortear(pontos, args.reps, args.semente)
     if nome == "latencia":
         pontos = [run(kbps=args.kbps, iframeSec=args.gop, latencyMs=l) for l in (300, 500, 800)]
+        return sortear(pontos, args.reps, args.semente)
+    if nome == "adaptativo":
+        pontos = [run(kbps=args.kbps, iframeSec=args.gop, latencyMs=l, adaptive=a,
+                      adaptMinKbps=args.adapt_min)
+                  for l in (300, 500) for a in (0, 1)]
         return sortear(pontos, args.reps, args.semente)
     sys.exit(f"plano desconhecido: {nome}")
 
@@ -124,6 +133,8 @@ MENU = [  # (chave, item do menu, formatação)
     ("overheadPct", "SRT Retransmit Overhead", lambda v: f"{v} %"),
     ("payloadSize", "SRT Payload Size", lambda v: f"{v} B"),
     ("maxBwKbps", "SRT Max Bandwidth", lambda v: "auto" if v == 0 else f"{v} kbps"),
+    ("adaptive", "Adaptive Bitrate", lambda v: "On" if v else "Off"),
+    ("adaptMinKbps", "Adaptive Min Bitrate", lambda v: f"{v} kbps"),
 ]
 
 # --------------------------------------------------------------------------------------
@@ -181,7 +192,7 @@ def conferir(eff, alvo):
     req = eff.get("requested", {})
     srt = eff.get("srt", {})
     div = []
-    for k in ("kbps", "iframeSec", "latencyMs", "overheadPct", "payloadSize", "maxBwKbps"):
+    for k in BASE:
         if alvo.get(k) is not None and req.get(k) != alvo[k]:
             div.append(f"{k}: pedido {alvo[k]}, app usa {req.get(k)}")
     neg = srt.get("latencyNegotiatedMs")
@@ -311,8 +322,8 @@ def classificar_rede(linha, ref, limiar):
 # Resumo por configuração
 # --------------------------------------------------------------------------------------
 
-METRICAS = ["congel_tela_300ms", "fps_real", "rx_perda_pct", "maior_parada_s", "rx_rtt_p95",
-            "rx_drop", "tx_drop"]
+METRICAS = ["congel_tela_300ms", "fps_real", "rx_perda_pct", "maior_parada_s", "tempo_parado_s",
+            "rx_rtt_p95", "rx_drop", "tx_drop", "enc_kbps", "pct_tempo_reduzido"]
 
 
 def num(v):
@@ -328,7 +339,7 @@ def mediana(vals):
 
 
 def resumir(resumo_csv, limiar=200, ref=None):
-    """Lê resultados.csv, agrupa por (kbps, GOP, latência) e grava resumo_por_config.csv.
+    """Lê resultados.csv, agrupa por (kbps, GOP, latência, adaptativo) e grava resumo_por_config.csv.
     Se o CSV não tiver a coluna "rede" (sessões antigas), classifica pelo rx_rtt_p95."""
     with open(resumo_csv) as f:
         linhas = list(csv.DictReader(f))
@@ -340,7 +351,8 @@ def resumir(resumo_csv, limiar=200, ref=None):
             ln["rede"], ln["rede_fonte"] = classificar_rede(ln, ref, limiar)
     grupos = {}
     for ln in linhas:
-        grupos.setdefault((ln.get("kbps"), ln.get("iframeSec"), ln.get("latencyMs")), []).append(ln)
+        grupos.setdefault((ln.get("kbps"), ln.get("iframeSec"), ln.get("latencyMs"),
+                           ln.get("adaptive") or "0"), []).append(ln)
 
     def med_grupo(lns):
         return {m: mediana([num(x.get(m)) for x in lns]) for m in METRICAS}
@@ -351,10 +363,10 @@ def resumir(resumo_csv, limiar=200, ref=None):
         return (inf if c is None else c, inf if fps is None else -fps, inf if perda is None else perda)
 
     saida = []
-    for (kbps, gop, lat), lns in grupos.items():
+    for (kbps, gop, lat, adapt), lns in grupos.items():
         boas = [x for x in lns if x.get("rede") == "boa"]
         med_t, med_b = med_grupo(lns), med_grupo(boas)
-        saida.append({"kbps": kbps, "iframeSec": gop, "latencyMs": lat,
+        saida.append({"kbps": kbps, "iframeSec": gop, "latencyMs": lat, "adaptive": adapt,
                       "n": len(lns), "n_rede_boa": len(boas),
                       **{f"{m}_med": med_t[m] for m in METRICAS},
                       **{f"{m}_med_rede_boa": med_b[m] for m in METRICAS},
@@ -366,13 +378,14 @@ def resumir(resumo_csv, limiar=200, ref=None):
         for pos, s in enumerate(saida, 1):
             s["pos_todas" if campo == "_ord_t" else "pos_rede_boa"] = pos
         print(f"\nRanking por configuração ({tipo}); medianas:")
-        print(f"  {'pos':>3} {'kbps':>5} {'GOP':>3} {'lat':>4} {'n':>2} {'boa':>3} "
-              f"{'congel':>6} {'fps':>6} {'perda%':>6} {'parada_s':>8} {'rtt_p95':>7}")
+        print(f"  {'pos':>3} {'kbps':>5} {'GOP':>3} {'lat':>4} {'adp':>3} {'n':>2} {'boa':>3} "
+              f"{'congel':>6} {'fps':>6} {'perda%':>6} {'parada_s':>8} {'parado_s':>8} {'rtt_p95':>7}")
         for s in saida:
             print(f"  {s['pos_todas' if campo == '_ord_t' else 'pos_rede_boa']:>3} {s['kbps']:>5} "
-                  f"{s['iframeSec']:>3} {s['latencyMs']:>4} {s['n']:>2} {s['n_rede_boa']:>3} "
+                  f"{s['iframeSec']:>3} {s['latencyMs']:>4} {s['adaptive']:>3} {s['n']:>2} {s['n_rede_boa']:>3} "
                   f"{fmt_num(s['congel_tela_300ms' + sufixo]):>6} {fmt_num(s['fps_real' + sufixo]):>6} "
                   f"{fmt_num(s['rx_perda_pct' + sufixo]):>6} {fmt_num(s['maior_parada_s' + sufixo]):>8} "
+                  f"{fmt_num(s['tempo_parado_s' + sufixo]):>8} "
                   f"{fmt_num(s['rx_rtt_p95' + sufixo]):>7}")
 
     saida.sort(key=lambda s: s["_ord_t"])
@@ -510,7 +523,7 @@ def media(rows, k):
 
 def resumo(rx, tx, probe):
     fr = probe.frames
-    fps = congel_pts = congel_wall = gap_max = None
+    fps = congel_pts = congel_wall = gap_max = parado = None
     if len(fr) >= 2:
         dur = fr[-1][1] - fr[0][1]
         fps = (len(fr) - 1) / dur if dur > 0 else None
@@ -519,6 +532,7 @@ def resumo(rx, tx, probe):
         congel_pts = sum(1 for g in gaps_pts if g > 0.1)     # > 3 quadros faltando
         congel_wall = sum(1 for g in gaps_wall if g > 0.3)   # tela parada > 300 ms
         gap_max = max(gaps_wall)
+        parado = sum(g for g in gaps_wall if g > 0.3)        # tempo total de tela parada
     keys = [p for _, p, k in fr if k]
     gop = statistics.mean([b - a for a, b in zip(keys, keys[1:])]) if len(keys) >= 2 else None
     rtts = [r["msRTT"] for r in rx if isinstance(r.get("msRTT"), (int, float))]
@@ -531,6 +545,7 @@ def resumo(rx, tx, probe):
         "congel_pts": congel_pts,
         "congel_tela_300ms": congel_wall,
         "maior_parada_s": r2(gap_max),
+        "tempo_parado_s": r2(parado),
         "rx_mbps": r2(media(rx, "mbpsReceiveRate")),
         "rx_rtt_med": r2(statistics.median(rtts)) if rtts else None,
         "rx_rtt_p95": r2(p95(rtts)),
@@ -554,9 +569,25 @@ def resumo(rx, tx, probe):
         "tx_drop": soma(tx, "srt.pktSndDrop"),
         "tx_sndbuf_ms_max": max([r["srt.msSndBuf"] for r in tx if "srt.msSndBuf" in r], default=None),
         "tx_lat_ms": tx[-1].get("srt.msSndTsbPdDelay") if tx else None,
+        # Bitrate adaptativo: alvo médio pedido ao encoder, % das amostras abaixo do teto e
+        # número de reduções (contador acumulado da sessão no app).
+        "enc_alvo_kbps": r2(media(tx, "encoder.targetKbps")),
+        "pct_tempo_reduzido": pct_reduzido(tx),
+        "adapt_reducoes": delta(tx, "adapt.decreases"),
+        "adapt_fila_ms_max": max([r["adapt.queueMs"] for r in tx if "adapt.queueMs" in r], default=None),
         "amostras_rx": len(rx),
         "amostras_tx": len(tx),
     }
+
+
+def pct_reduzido(tx):
+    """% das amostras de 1 Hz em que o alvo do encoder estava abaixo do bitrate configurado."""
+    pares = [(r["encoder.targetKbps"], r["encoder.configuredKbps"]) for r in tx
+             if isinstance(r.get("encoder.targetKbps"), (int, float))
+             and isinstance(r.get("encoder.configuredKbps"), (int, float))]
+    if not pares:
+        return None
+    return r2(100 * sum(1 for alvo, teto in pares if alvo < teto) / len(pares))
 
 
 def r2(v):
@@ -570,7 +601,7 @@ def r2(v):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--app", help="URL do app no RC, ex.: http://10.50.20.10:8080")
-    ap.add_argument("--plano", default="bancada", choices=["bancada", "teto", "matriz", "latencia"])
+    ap.add_argument("--plano", default="bancada", choices=["bancada", "teto", "matriz", "latencia", "adaptativo"])
     ap.add_argument("--duracao", type=int, default=120, help="segundos por rodada (bancada: 30)")
     ap.add_argument("--aquecimento", type=int, default=10, help="segundos após conectar antes de medir")
     ap.add_argument("--reps", type=int, default=None,
@@ -586,8 +617,10 @@ def main():
                     help="ms; rodada com P95 do RTT acima disso é 'rede ruim' (padrão 200)")
     ap.add_argument("--resumir", metavar="PASTA",
                     help="só recalcula resumo_por_config.csv a partir de PASTA/resultados.csv")
-    ap.add_argument("--kbps", type=int, default=3000, help="plano latencia")
-    ap.add_argument("--gop", type=int, default=2, help="plano latencia")
+    ap.add_argument("--kbps", type=int, default=3000, help="planos latencia e adaptativo")
+    ap.add_argument("--gop", type=int, default=2, help="planos latencia e adaptativo")
+    ap.add_argument("--adapt-min", type=int, default=1200,
+                    help="plano adaptativo: piso do bitrate adaptativo em kbps (800, 1000, 1200, 1500, 2000)")
     ap.add_argument("--path", default="drone_1")
     ap.add_argument("--rtsp", default="rtsp://localhost:8554")
     ap.add_argument("--api", default="http://localhost:9997")
@@ -637,7 +670,7 @@ def main():
                                   stderr=subprocess.DEVNULL)
 
     rodadas = plano(args.plano, args)
-    sorteado = args.plano in ("matriz", "latencia")
+    sorteado = args.plano in ("matriz", "latencia", "adaptativo")
     if sorteado:
         print(f"Ordem sorteada: semente {args.semente}, {args.reps} repetições, "
               f"{len(rodadas)} rodadas (~{len(rodadas) * (args.duracao + args.aquecimento + 15) / 60:.0f} min)")
@@ -723,7 +756,9 @@ def main():
             salvar_csv(resumo_csv, linhas)
             print(f"  fps={r['fps_real']} congel={r['congel_tela_300ms']} rx={r['rx_mbps']}Mbps "
                   f"rtt_p95={r['rx_rtt_p95']} perda={r['rx_perda_pct']}% | enc={r['enc_kbps']}kbps "
-                  f"tx_drop={r['tx_drop']} retrans={r['tx_retrans']} fila_desc={r['fila_descartes']}")
+                  f"tx_drop={r['tx_drop']} retrans={r['tx_retrans']} fila_desc={r['fila_descartes']}"
+                  + (f" | alvo={r['enc_alvo_kbps']}kbps reduzido={r['pct_tempo_reduzido']}% "
+                     f"reducoes={r['adapt_reducoes']}" if alvo.get("adaptive") else ""))
             if pingers:
                 print("  ping: " + "  ".join(
                     f"{p.rotulo} p95={linha.get(f'ping_{p.rotulo}_rtt_p95')}ms "
