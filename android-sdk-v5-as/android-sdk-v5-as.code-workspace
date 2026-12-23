@@ -1,0 +1,19 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"path": "../android-sdk-v5-sample"
+		},
+		{
+			"path": "../android-sdk-v5-uxsdk"
+		},
+		{
+			"path": "../test"
+		}
+	],
+	"settings": {
+		"java.configuration.updateBuildConfiguration": "automatic"
+	}
+}

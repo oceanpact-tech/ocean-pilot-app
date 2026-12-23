@@ -76,3 +76,7 @@ ANDROID_FIX_REQUIRED.md
 
 # Developer-local editor config (absolute paths differ per machine)
 .vscode/settings.json
+
+# SRT test results (test/srt_test_matrix.py)
+test/resultados/
+test/relatorios/

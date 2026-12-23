@@ -52,10 +52,13 @@ import dji.sampleV5.aircraft.models.MediaVM
 import dji.sampleV5.aircraft.models.PayloadWidgetVM
 import dji.sampleV5.aircraft.models.VirtualStickVM
 import dji.sampleV5.aircraft.server.TelemetryServer
+
 import dji.sampleV5.aircraft.webrtc.WebRTCMediaOptions
 import dji.sampleV5.aircraft.webrtc.WebRTCStreamer
 import dji.sampleV5.aircraft.webrtc.WebRTCStreamMetrics
+
 import dji.sampleV5.aircraft.webrtc.TelemetryProvider
+
 import dji.sdk.keyvalue.key.BatteryKey
 import dji.sdk.keyvalue.key.CameraKey
 import dji.sdk.keyvalue.key.DJIKey
@@ -132,6 +135,13 @@ import android.net.nsd.NsdServiceInfo
 import dji.sampleV5.aircraft.util.ToastUtils
 import dji.v5.manager.aircraft.virtualstick.VirtualStickManager
 
+// Video streaming
+import dji.sampleV5.aircraft.videostreaming.VideoStreamConfig
+import dji.sampleV5.aircraft.videostreaming.StreamOptions
+import dji.sampleV5.aircraft.videostreaming.SrtStreamer
+import dji.sampleV5.aircraft.videostreaming.SharedDJIFrameSource as SrtSharedFrameSource
+import dji.sampleV5.aircraft.videostreaming.SrtParams
+
 /**
  * WildBridge Default Layout Activity
  * 
@@ -148,7 +158,8 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         private const val TAG_THERMAL = "WildBridgeThermal"
         private const val HTTP_PORT = 8080
         private const val TELEMETRY_PORT = 8081
-        private const val MEDIAMTX_WHIP_PORT = 8889  // mediamtx WebRTC port for WHIP publish
+        private const val MEDIAMTX_WHIP_PORT = 8889   // mediamtx WebRTC port for WHIP publish
+        private const val MEDIAMTX_SRT_PORT = 8890    // mediamtx port for SRT publish
         private const val PREF_DRONE_NAME = "drone_name"
         private const val PREF_MEDIAMTX_SERVER = "mediamtx_server"
         private const val SAFETY_TOKEN = "98"
@@ -167,6 +178,24 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         // mDNS/Zeroconf service type
         private const val MDNS_SERVICE_TYPE = "_wildbridge._tcp."
         private val WEBRTC_FPS_OPTIONS = intArrayOf(5, 10, 15, 20, 25, 30)
+
+        // Video streaming
+        private const val PREF_SRT_KBPS = "srt_kbps"            // 0 = padrão do preset
+        private const val PREF_SRT_IFRAME = "srt_iframe_sec"
+        private const val PREF_SRT_LATENCY = "srt_latency_ms"   // 0 (legado) = SrtParams.DEFAULT_LATENCY_MS
+        private const val PREF_SRT_OVERHEAD = "srt_overhead_pct"
+        private const val PREF_SRT_PAYLOAD = "srt_payload_size"
+        private const val PREF_SRT_MAXBW = "srt_maxbw_kbps"      // 0 = relativo ao bitrate de entrada
+        private val SRT_KBPS_OPTIONS = intArrayOf(0, 1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500, 6000, 8000)
+        private val SRT_IFRAME_OPTIONS = intArrayOf(1, 2, 3, 4)
+        private val SRT_LATENCY_OPTIONS = intArrayOf(120, 200, 300, 500, 800, 1200, 2000)
+        private val SRT_OVERHEAD_OPTIONS = intArrayOf(10, 15, 25, 35, 50, 75, 100)
+        private val SRT_PAYLOAD_OPTIONS = intArrayOf(1316, 1128, 940, 752)   // múltiplos de 188 (MPEG-TS)
+        private val SRT_MAXBW_OPTIONS = intArrayOf(0, 2000, 3000, 4000, 5000, 6000, 8000)
+        private const val PREF_SRT_ADAPTIVE = "srt_adaptive"       // 0 = off, 1 = on
+        private const val PREF_SRT_ADAPT_MIN = "srt_adapt_min_kbps"
+        private val SRT_ADAPTIVE_OPTIONS = intArrayOf(0, 1)
+        private val SRT_ADAPT_MIN_OPTIONS = intArrayOf(800, 1000, 1200, 1500, 2000)
     }
 
     private enum class StreamResolutionPreset(
@@ -176,10 +205,26 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         val height: Int,
         val bitrate: Int
     ) {
-        AUTO("auto", "Auto / native", 0, 0, 6_000_000),
-        FULL_HD("1080p", "1080p", 1920, 1080, 6_000_000),
-        HD("720p", "720p", 1280, 720, 3_500_000),
-        SD("480p", "480p", 640, 480, 1_500_000);
+        AUTO(
+            "auto", "Auto / native", 
+            StreamOptions.NATIVE_WIDTH, StreamOptions.NATIVE_HEIGHT, 
+            StreamOptions.AUTO_BITRATE_BPS
+        ),
+        FULL_HD(
+            "1080p", "1080p", 
+            StreamOptions.FULL_HD_WIDTH, StreamOptions.FULL_HD_HEIGHT, 
+            StreamOptions.FULL_HD_BITRATE_BPS
+        ),
+        HD(
+            "720p", "720p", 
+            StreamOptions.HD_WIDTH, StreamOptions.HD_HEIGHT, 
+            StreamOptions.HD_BITRATE_BPS
+        ),
+        SD(
+            "480p", "480p",
+            StreamOptions.SD_WIDTH, StreamOptions.SD_HEIGHT, 
+            StreamOptions.SD_BITRATE_BPS
+        );
 
         companion object {
             fun fromPref(value: String?): StreamResolutionPreset {
@@ -199,9 +244,10 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
     // Servers
     private var httpServer: SimpleHttpServer? = null
     private var telemetryServer: TelemetryServer? = null
-    private var webRTCStreamer: WebRTCStreamer? = null
-    @Volatile private var lastWhipUrl: String? = null  // Remembered for FPS/Quality mode restarts
-    
+    private var srtStreamer: SrtStreamer? = null
+    private var srtFrameSource: SrtSharedFrameSource? = null
+    @Volatile private var lastTelemetryClientIp: String? = null
+
     // Discovery (UDP broadcast/multicast)
     private var discoverySocket: DatagramSocket? = null
     private var multicastSocket: MulticastSocket? = null
@@ -219,6 +265,9 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
     // Drone Configuration
     private lateinit var sharedPreferences: SharedPreferences
     private var droneName: String = DEFAULT_DRONE_NAME
+    
+    // Video streaming
+    private val srtLock = Any()
 
     // Phone Location
     private var locationManager: LocationManager? = null
@@ -608,17 +657,34 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
 
     // ==================== End Pilot / Safety Authority ====================
 
-    private fun buildWebRTCOptions(): WebRTCMediaOptions {
+    // private fun buildWebRTCOptions(): WebRTCMediaOptions {
+    //     val preset = getWebRTCResolutionPreset()
+    //     return if (preset == StreamResolutionPreset.AUTO) {
+    //         WebRTCMediaOptions.native().copy(fps = getWebRTCFps())
+    //     } 
+    //     else {
+    //         WebRTCMediaOptions(
+    //             videoResolutionWidth = preset.width,
+    //             videoResolutionHeight = preset.height,
+    //             fps = getWebRTCFps(),
+    //             videoBitrate = preset.bitrate,
+    //             videoCodec = "H264"
+    //         )
+    //     }
+    // }
+
+    private fun buildVideoStreamConfig(): VideoStreamConfig {
         val preset = getWebRTCResolutionPreset()
+        val fps = getWebRTCFps()
         return if (preset == StreamResolutionPreset.AUTO) {
-            WebRTCMediaOptions.native().copy(fps = getWebRTCFps())
+            VideoStreamConfig.native().copy(fps = fps)
         } else {
-            WebRTCMediaOptions(
-                videoResolutionWidth = preset.width,
-                videoResolutionHeight = preset.height,
-                fps = getWebRTCFps(),
-                videoBitrate = preset.bitrate,
-                videoCodec = "H264"
+            VideoStreamConfig(
+                width = preset.width,
+                height = preset.height,
+                fps = fps,
+                bitrateBps = preset.bitrate,
+                codec = StreamOptions.CODEC
             )
         }
     }
@@ -807,7 +873,7 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         }
         if (isConnected && sharedPreferences.getBoolean(PREF_MOCK_VIDEO_ENABLED, false)) {
             sharedPreferences.edit().putBoolean(PREF_MOCK_VIDEO_ENABLED, false).apply()
-            webRTCStreamer?.setMockVideoEnabled(false)
+//            webRTCStreamer?.setMockVideoEnabled(false)
         }
         updateMockVideoVisibility()
         refreshMockTelemetryMode()
@@ -827,7 +893,7 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             }
             sharedPreferences.edit().putBoolean(PREF_MOCK_VIDEO_ENABLED, isChecked).apply()
             updateMockVideoToggleUi(isChecked)
-            webRTCStreamer?.setMockVideoEnabled(isChecked)
+//            webRTCStreamer?.setMockVideoEnabled(isChecked)
             refreshMockTelemetryMode()
             val label = if (isChecked) "Mock MP4 video enabled" else "DJI camera video enabled"
             Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
@@ -978,20 +1044,20 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
      * Start WHIP publishing on the existing WebRTC streamer.
      * Called automatically when the bridge connects to the telemetry server.
      */
-    private fun startWhipPublishing(whipUrl: String) {
-        lastWhipUrl = whipUrl  // Remember for FPS/Quality mode restarts
-        val streamer = webRTCStreamer
-        if (streamer == null) {
-            Log.w(TAG, "Cannot start WHIP — WebRTCStreamer not initialized yet")
-            return
-        }
-        try {
-            streamer.startWhip(whipUrl)
-            Log.i(TAG, "WHIP publishing started: $whipUrl")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to start WHIP publishing: ${e.message}", e)
-        }
-    }
+//    private fun startWhipPublishing(whipUrl: String) {
+//        lastWhipUrl = whipUrl  // Remember for FPS/Quality mode restarts
+//        val streamer = webRTCStreamer
+//        if (streamer == null) {
+//            Log.w(TAG, "Cannot start WHIP — WebRTCStreamer not initialized yet")
+//            return
+//        }
+//        try {
+//            streamer.startWhip(whipUrl)
+//            Log.i(TAG, "WHIP publishing started: $whipUrl")
+//        } catch (e: Exception) {
+//            Log.e(TAG, "Failed to start WHIP publishing: ${e.message}", e)
+//        }
+//    }
 
     // ==================== End Video Mode Toggle ====================
 
@@ -1178,10 +1244,18 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         val internalStatus = getDroneStorageStatus(CameraStorageLocation.INTERNAL, "Internal")
         PopupMenu(this, anchor).apply {
             menu.add(0, 1, 0, "Change Drone Name")
-            menu.add(0, 2, 1, "Set WHIP Server")
-            menu.add(0, 5, 2, "WebRTC FPS: ${getWebRTCFps()}")
-            menu.add(0, 7, 3, "WebRTC Resolution: ${getWebRTCResolutionPreset().menuLabel}")
-            var nextOrder = 3
+            menu.add(0, 2, 1, "Set MediaMTX Server IP")
+            menu.add(0, 5, 2, "Video FPS: ${getWebRTCFps()}")
+            menu.add(0, 7, 3, "Video Resolution: ${getWebRTCResolutionPreset().menuLabel}")
+            menu.add(0, 8, 4, "Video Bitrate: ${srtKbpsLabel(getSrtKbps())}")
+            menu.add(0, 9, 5, "Keyframe Interval: ${getSrtIframeSec()} s")
+            menu.add(0, 10, 6, "SRT Latency: ${srtLatencyLabel(getSrtLatencyMs())}")
+            menu.add(0, 11, 7, "SRT Retransmit Overhead: ${getSrtOverheadPct()} %")
+            menu.add(0, 12, 8, "SRT Payload Size: ${getSrtPayloadSize()} B")
+            menu.add(0, 13, 9, "SRT Max Bandwidth: ${srtMaxBwLabel(getSrtMaxBwKbps())}")
+            menu.add(0, 14, 10, "Adaptive Bitrate: ${srtAdaptiveLabel(getSrtAdaptive())}")
+            menu.add(0, 15, 11, "Adaptive Min Bitrate: ${getSrtAdaptMinKbps()} kbps")
+            var nextOrder = 12
             if (shouldAllowMockVideo()) {
                 menu.add(0, 6, nextOrder++, "Mock Video: ${if (isMockVideoEnabled()) "On" else "Off"}")
             }
@@ -1311,6 +1385,7 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
                     Log.i(TAG, "Drone name set to: $droneName")
                     Toast.makeText(this, "Drone name saved: $droneName", Toast.LENGTH_SHORT).show()
                     updateDroneNameDisplay()
+                    applySrtServerConfiguration() // UPDATE VIDEO
                 } else {
                     droneName = DEFAULT_DRONE_NAME
                     sharedPreferences.edit().putString(PREF_DRONE_NAME, droneName).apply()
@@ -1332,12 +1407,12 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
     private fun showMediamtxServerDialog() {
         val input = EditText(this)
         val current = sharedPreferences.getString(PREF_MEDIAMTX_SERVER, "").orEmpty()
-        input.hint = "host o host:puerto (ej: 10.233.132.21:8889)"
+        input.hint = "host ou host:porta (ex: 10.233.132.21:8890)"
         input.setText(current)
 
         AlertDialog.Builder(this)
-            .setTitle("WHIP / mediamtx server")
-            .setMessage("Opcional: si se deja vacío, se usa la IP del primer cliente de telemetría.")
+            .setTitle("SRT / mediamtx server")
+            .setMessage("Opcional: se vazio, será usado o IP do primeiro cliente de telemetria.")
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
                 val value = input.text.toString().trim()
@@ -1345,6 +1420,7 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
                 val shown = if (value.isEmpty()) "auto (client IP)" else value
                 Log.i(TAG, "Mediamtx server set to: $shown")
                 Toast.makeText(this, "WHIP server: $shown", Toast.LENGTH_SHORT).show()
+                applySrtServerConfiguration() // UPDATE VIDEO
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -1360,9 +1436,10 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             .setSingleChoiceItems(labels, checkedIndex) { dialog, which ->
                 val selectedFps = WEBRTC_FPS_OPTIONS[which]
                 sharedPreferences.edit().putInt(PREF_WEBRTC_FPS, selectedFps).apply()
-                webRTCStreamer?.changeMediaOptions(buildWebRTCOptions())
+//                webRTCStreamer?.changeMediaOptions(buildWebRTCOptions())
                 Toast.makeText(this, "WebRTC FPS: $selectedFps", Toast.LENGTH_SHORT).show()
                 Log.i(TAG, "WebRTC frame rate set to $selectedFps fps")
+                applySrtServerConfiguration() // UPDATE VIDEO
                 dialog.dismiss()
             }
             .setNegativeButton("Cancel", null)
@@ -1381,12 +1458,13 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             .setSingleChoiceItems(labels, checkedIndex) { dialog, which ->
                 val selectedPreset = presets[which]
                 sharedPreferences.edit().putString(PREF_WEBRTC_RESOLUTION, selectedPreset.prefValue).apply()
-                webRTCStreamer?.changeMediaOptions(buildWebRTCOptions())
+//                webRTCStreamer?.changeMediaOptions(buildWebRTCOptions())
                 Toast.makeText(this, "WebRTC resolution: ${selectedPreset.menuLabel}", Toast.LENGTH_SHORT).show()
                 Log.i(
                     TAG,
                     "WebRTC resolution set to ${if (selectedPreset.width > 0 && selectedPreset.height > 0) "${selectedPreset.width}x${selectedPreset.height}" else "native source"}"
                 )
+                applySrtServerConfiguration() // UPDATE VIDEO
                 dialog.dismiss()
             }
             .setNegativeButton("Cancel", null)
@@ -1508,29 +1586,31 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         })
     }
 
-    private fun buildWhipUrl(clientIp: String): String {
-        val safeDroneName = droneName.trim().ifEmpty {
-            DEFAULT_DRONE_NAME
-        }
+    private fun buildSrtUrl(clientIp: String): String {
+        val safeDroneName = droneName.trim()
+            .replace(Regex("\\s+"), "_")
+            .ifEmpty { DEFAULT_DRONE_NAME }
 
         val configuredServer = sharedPreferences.getString(PREF_MEDIAMTX_SERVER, "")
             ?.trim()
             .orEmpty()
 
-        val hostAndPort = if (configuredServer.isEmpty()) {
-            "$clientIp:$MEDIAMTX_WHIP_PORT"
-        } else {
-            var normalized = configuredServer
-                .removePrefix("http://")
-                .removePrefix("https://")
-                .trimEnd('/')
-            if (!normalized.contains(':')) {
-                normalized = "$normalized:$MEDIAMTX_WHIP_PORT"
-            }
-            normalized
-        }
+        val hostAndPort =
+            if (configuredServer.isEmpty()) { "$clientIp:$MEDIAMTX_SRT_PORT" }
+            else {
+                val cleaned = configuredServer
+                    .removePrefix("srt://")
+                    .removePrefix("http://")
+                    .removePrefix("https://")
+                    .substringBefore("/")
+                val host = cleaned.substringBefore(":")
+                val port = cleaned.substringAfter(":", "").toIntOrNull()
 
-        return "http://$hostAndPort/$safeDroneName/whip"
+                val finalPort = if (port == null || port == MEDIAMTX_WHIP_PORT) MEDIAMTX_SRT_PORT else port
+                "$host:$finalPort"
+            }
+
+        return "srt://$hostAndPort/publish:$safeDroneName"
     }
 
     private fun startLocationUpdates() {
@@ -1603,9 +1683,10 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             try {
                 telemetryServer = TelemetryServer(TELEMETRY_PORT, ::getTelemetryJson)
                 telemetryServer?.onFirstClientConnected = { clientIp ->
-                    val whipUrl = buildWhipUrl(clientIp)
-                    Log.i(TAG, "First telemetry client from $clientIp — starting WHIP: $whipUrl")
-                    Thread { startWhipPublishing(whipUrl) }.start()
+                    lastTelemetryClientIp = clientIp
+                    val srtUrl = "srt://$clientIp:8890/live/stream"
+                    Log.i(TAG, "First telemetry client from $clientIp — starting SRT stream to: $srtUrl")
+                    applySrtServerConfiguration()
                 }
                 telemetryServer?.start()
                 Log.i(TAG, "Telemetry server started on $deviceIp:$TELEMETRY_PORT")
@@ -1616,43 +1697,48 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             Log.w(TAG, "Telemetry port $TELEMETRY_PORT already in use")
         }
 
-        // WebRTC video via WHIP — create the shared frame source/publisher.
-        // WHIP publishing starts automatically when bridge connects to telemetry.
+        // SRT Video Pipeline Initialization
         try {
-            webRTCStreamer = WebRTCStreamer(
-                context = applicationContext,
-                cameraIndex = ComponentIndexType.LEFT_OR_MAIN,
-                droneName = droneName,
-                options = buildWebRTCOptions(),
-                mockVideoEnabled = isMockVideoEnabled()
-            )
-            webRTCStreamer?.listener = object : WebRTCStreamer.WebRTCStreamerListener {
-                override fun onServerStarted(ip: String, port: Int) {
-                    Log.i(TAG, "WHIP publishing from $ip")
-                }
-                override fun onServerStopped() {
-                    Log.i(TAG, "WebRTC streamer stopped")
-                }
-                override fun onServerError(error: String) {
-                    Log.e(TAG, "WebRTC error: $error")
-                }
-                override fun onMetrics(metrics: WebRTCStreamMetrics) {
-                    lastWebRTCMetrics = metrics
-                    rebuildTelemetryCache()
-                    mainHandler.post { updateWebRTCMetricsView(metrics) }
-                }
-            }
-            Log.i(TAG, "WebRTC streamer ready (WHIP starts on first telemetry client)")
+            val config = buildVideoStreamConfig()
+            srtStreamer = SrtStreamer(applicationContext)
+            srtFrameSource = SrtSharedFrameSource(ComponentIndexType.LEFT_OR_MAIN, droneName)
+            srtFrameSource?.srtStreamer = srtStreamer
+            srtFrameSource?.changeFrameRate(config.fps)
+            srtFrameSource?.startCapture()
 
-            // If the telemetry callback already fired before streamer was ready, start now
-            val pendingUrl = lastWhipUrl
-            if (pendingUrl != null) {
-                Log.i(TAG, "Deferred WHIP start: $pendingUrl")
-                Thread { startWhipPublishing(pendingUrl) }.start()
-            }
+            applySrtServerConfiguration()
         } catch (e: Exception) {
-            Log.e(TAG, "Error creating WebRTC streamer: ${e.message}")
+            Log.e(TAG, "Error creating SRT streamer: ${e.message}")
         }
+    }
+
+    private fun applySrtServerConfiguration() {
+        val config = buildVideoStreamConfig()
+        val configuredServer = sharedPreferences.getString(PREF_MEDIAMTX_SERVER, "")
+            ?.trim()
+            .orEmpty()
+        val fallbackIp = lastTelemetryClientIp?.trim().orEmpty()
+
+        srtFrameSource?.changeFrameRate(config.fps)
+
+        Thread {
+            synchronized(srtLock) {
+                val streamer = srtStreamer ?: return@synchronized
+
+                if (configuredServer.isEmpty() && fallbackIp.isEmpty()) {
+                    Log.i(TAG, "No SRT server configured and no telemetry client IP yet — stopping stream if active")
+                    streamer.stopStream()
+                    return@synchronized
+                }
+
+                val srtUrl = buildSrtUrl(fallbackIp)
+                Log.i(TAG, "Applying SRT config -> url=$srtUrl, ${config.width}x${config.height}@${config.fps}fps")
+                streamer.stopStream()
+                streamer.prepareVideo(config)
+                streamer.applyParams(buildSrtParams())
+                streamer.startStream(srtUrl)
+            }
+        }.start()
     }
 
     private fun showServerInfo() {
@@ -1662,7 +1748,7 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             IP: $deviceIp
             HTTP Commands: $HTTP_PORT
             Telemetry: $TELEMETRY_PORT
-            Video: WHIP (auto on bridge connect)
+            Video: SRT (auto on bridge connect)
         """.trimIndent()
         
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
@@ -1699,12 +1785,13 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
             httpServer?.stop()
             telemetryServer?.onFirstClientConnected = null
             telemetryServer?.stop()
-            webRTCStreamer?.listener = null
-            webRTCStreamer?.stop()
+            srtStreamer?.stopStream()
+            srtFrameSource?.dispose()
             stopDiscoveryServer()
             httpServer = null
             telemetryServer = null
-            webRTCStreamer = null
+            srtStreamer = null
+            srtFrameSource = null
 
             // Unregister mDNS service
             unregisterMdnsService()
@@ -1759,9 +1846,9 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
     
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menu.add(0, 1, 0, "Change Drone Name")
-        menu.add(0, 2, 1, "Set WHIP Server")
-        menu.add(0, 5, 2, "WebRTC FPS: ${getWebRTCFps()}")
-        menu.add(0, 7, 3, "WebRTC Resolution: ${getWebRTCResolutionPreset().menuLabel}")
+        menu.add(0, 2, 1, "Set SRT Server")
+        menu.add(0, 5, 2, "Video FPS: ${getWebRTCFps()}")
+        menu.add(0, 7, 3, "Video Resolution: ${getWebRTCResolutionPreset().menuLabel}")
         var nextOrder = 3
         if (shouldAllowMockVideo()) {
             menu.add(0, 6, nextOrder++, "Mock Video: ${if (isMockVideoEnabled()) "On" else "Off"}")
@@ -1774,6 +1861,156 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         return if (handleWildBridgeMenuItem(item.itemId)) true else super.onOptionsItemSelected(item)
     }
+
+
+    // #########################################################################
+
+    private fun getSrtKbps() = sharedPreferences.getInt(PREF_SRT_KBPS, 0)
+    private fun getSrtIframeSec() = sharedPreferences.getInt(PREF_SRT_IFRAME, 1)
+    private fun getSrtLatencyMs() = sharedPreferences.getInt(PREF_SRT_LATENCY, 0)
+        .takeIf { it > 0 } ?: SrtParams.DEFAULT_LATENCY_MS
+    private fun getSrtOverheadPct() = sharedPreferences.getInt(PREF_SRT_OVERHEAD, SrtParams.DEFAULT_OVERHEAD_PCT)
+    private fun getSrtPayloadSize() = sharedPreferences.getInt(PREF_SRT_PAYLOAD, SrtParams.DEFAULT_PAYLOAD_SIZE)
+    private fun getSrtMaxBwKbps() = sharedPreferences.getInt(PREF_SRT_MAXBW, 0)
+    private fun getSrtAdaptive() = sharedPreferences.getInt(PREF_SRT_ADAPTIVE, 0)
+    private fun getSrtAdaptMinKbps() = sharedPreferences.getInt(PREF_SRT_ADAPT_MIN, SrtParams.DEFAULT_ADAPT_MIN_KBPS)
+
+    private fun srtKbpsLabel(v: Int) = if (v == 0) "preset default" else "$v kbps"
+    private fun srtLatencyLabel(v: Int) = "$v ms"
+    private fun srtMaxBwLabel(v: Int) = if (v == 0) "auto (bitrate + overhead)" else "$v kbps"
+    private fun srtAdaptiveLabel(v: Int) = if (v == 1) "On" else "Off"
+
+    private fun buildSrtParams() = SrtParams(
+        kbps = getSrtKbps().takeIf { it > 0 },
+        iframeSec = getSrtIframeSec(),
+        latencyMs = getSrtLatencyMs(),
+        overheadPct = getSrtOverheadPct(),
+        payloadSize = getSrtPayloadSize(),
+        maxBwKbps = getSrtMaxBwKbps(),
+        adaptive = getSrtAdaptive() == 1,
+        adaptMinKbps = getSrtAdaptMinKbps()
+    )
+
+    private class SrtHttpField(val key: String, val pref: String, val options: IntArray, val current: () -> Int)
+
+    /**
+     * POST /video/srt/config, body e.g. {"kbps":3000,"iframeSec":2,"latencyMs":500}. Any subset of
+     * kbps, iframeSec, latencyMs, overheadPct, payloadSize, maxBwKbps, adaptive (0/1),
+     * adaptMinKbps; each must be one of the
+     * values the settings menu offers. Saves them like the menu does and restarts the stream only
+     * if something changed. Refused while the motors are on: the restart blanks the pilot's video.
+     */
+    private fun applySrtConfigFromHttp(body: String): org.json.JSONObject {
+        fun error(msg: String) = org.json.JSONObject().put("error", msg)
+        if (areMotorsOnKey.get(false)) {
+            return error("refused: motors are on (restarting the stream would blank the pilot's video)")
+        }
+        val json = try {
+            org.json.JSONObject(body.ifBlank { "{}" })
+        } catch (e: Exception) {
+            return error("invalid JSON: ${e.message}")
+        }
+        val fields = listOf(
+            SrtHttpField("kbps", PREF_SRT_KBPS, SRT_KBPS_OPTIONS, ::getSrtKbps),
+            SrtHttpField("iframeSec", PREF_SRT_IFRAME, SRT_IFRAME_OPTIONS, ::getSrtIframeSec),
+            SrtHttpField("latencyMs", PREF_SRT_LATENCY, SRT_LATENCY_OPTIONS, ::getSrtLatencyMs),
+            SrtHttpField("overheadPct", PREF_SRT_OVERHEAD, SRT_OVERHEAD_OPTIONS, ::getSrtOverheadPct),
+            SrtHttpField("payloadSize", PREF_SRT_PAYLOAD, SRT_PAYLOAD_OPTIONS, ::getSrtPayloadSize),
+            SrtHttpField("maxBwKbps", PREF_SRT_MAXBW, SRT_MAXBW_OPTIONS, ::getSrtMaxBwKbps),
+            SrtHttpField("adaptive", PREF_SRT_ADAPTIVE, SRT_ADAPTIVE_OPTIONS, ::getSrtAdaptive),
+            SrtHttpField("adaptMinKbps", PREF_SRT_ADAPT_MIN, SRT_ADAPT_MIN_OPTIONS, ::getSrtAdaptMinKbps)
+        )
+        val unknown = json.keys().asSequence().filter { k -> fields.none { it.key == k } }.toList()
+        if (unknown.isNotEmpty()) return error("unknown keys: $unknown (accepted: ${fields.map { it.key }})")
+
+        val updates = mutableListOf<Pair<SrtHttpField, Int>>()
+        for (f in fields) {
+            if (!json.has(f.key)) continue
+            val raw = json.get(f.key)
+            val num = raw as? Number
+            val v = num?.toInt()
+            if (num == null || v == null || v.toDouble() != num.toDouble() || v !in f.options) {
+                return error("${f.key}=$raw not allowed; options: ${f.options.joinToString()}")
+            }
+            updates += f to v
+        }
+        val changed = updates.filter { (f, v) -> f.current() != v }
+        if (changed.isNotEmpty()) {
+            val editor = sharedPreferences.edit()
+            changed.forEach { (f, v) -> editor.putInt(f.pref, v) }
+            editor.apply()
+            Log.i(TAG, "SRT config via HTTP: ${changed.joinToString { (f, v) -> "${f.key}=$v" }}")
+            runOnUiThread { applySrtServerConfiguration() }
+        }
+        return org.json.JSONObject()
+            .put("ok", true)
+            .put("restarting", changed.isNotEmpty())
+            .put("changed", org.json.JSONObject().apply { changed.forEach { (f, v) -> put(f.key, v) } })
+    }
+
+
+    /**
+     * POST /video/srt/bitrate, body {"kbps":1500}: test hook that changes the encoder bitrate on
+     * the fly, without restarting the stream, to measure how fast the encoder follows. Not saved;
+     * the next restart goes back to the configured bitrate. Refused while adaptive bitrate is on.
+     */
+    private fun setSrtBitrateFromHttp(body: String): org.json.JSONObject {
+        fun error(msg: String) = org.json.JSONObject().put("error", msg)
+        val kbps = try {
+            org.json.JSONObject(body.ifBlank { "{}" }).getInt("kbps")
+        } catch (e: Exception) {
+            return error("body must be {\"kbps\": <int>}: ${e.message}")
+        }
+        val streamer = srtStreamer ?: return error("no SRT streamer")
+        streamer.setBitrateNow(kbps)?.let { return error(it) }
+        Log.i(TAG, "SRT bitrate via HTTP: $kbps kbps")
+        return org.json.JSONObject().put("ok", true).put("kbps", kbps)
+    }
+
+    private fun showSrtChoiceDialog(
+        title: String, prefKey: String, options: IntArray, current: Int, label: (Int) -> String
+    ) {
+        val labels = options.map(label).toTypedArray()
+        val checked = options.indexOf(current).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                sharedPreferences.edit().putInt(prefKey, options[which]).apply()
+                Toast.makeText(this, "$title: ${label(options[which])}", Toast.LENGTH_SHORT).show()
+                Log.i(TAG, "$title set to ${label(options[which])}")
+                applySrtServerConfiguration()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showSrtBitrateDialog() = showSrtChoiceDialog(
+        "SRT video bitrate", PREF_SRT_KBPS, SRT_KBPS_OPTIONS, getSrtKbps(), ::srtKbpsLabel
+    )
+    private fun showSrtKeyframeDialog() = showSrtChoiceDialog(
+        "Keyframe interval", PREF_SRT_IFRAME, SRT_IFRAME_OPTIONS, getSrtIframeSec()
+    ) { "$it s" }
+    private fun showSrtLatencyDialog() = showSrtChoiceDialog(
+        "SRT latency", PREF_SRT_LATENCY, SRT_LATENCY_OPTIONS, getSrtLatencyMs(), ::srtLatencyLabel
+    )
+    private fun showSrtOverheadDialog() = showSrtChoiceDialog(
+        "SRT retransmit overhead", PREF_SRT_OVERHEAD, SRT_OVERHEAD_OPTIONS, getSrtOverheadPct()
+    ) { "$it %" }
+    private fun showSrtPayloadDialog() = showSrtChoiceDialog(
+        "SRT payload size", PREF_SRT_PAYLOAD, SRT_PAYLOAD_OPTIONS, getSrtPayloadSize()
+    ) { "$it B (${it / 188} TS)" }
+    private fun showSrtMaxBwDialog() = showSrtChoiceDialog(
+        "SRT max bandwidth", PREF_SRT_MAXBW, SRT_MAXBW_OPTIONS, getSrtMaxBwKbps(), ::srtMaxBwLabel
+    )
+    private fun showSrtAdaptiveDialog() = showSrtChoiceDialog(
+        "Adaptive bitrate", PREF_SRT_ADAPTIVE, SRT_ADAPTIVE_OPTIONS, getSrtAdaptive(), ::srtAdaptiveLabel
+    )
+    private fun showSrtAdaptMinDialog() = showSrtChoiceDialog(
+        "Adaptive minimum bitrate", PREF_SRT_ADAPT_MIN, SRT_ADAPT_MIN_OPTIONS, getSrtAdaptMinKbps()
+    ) { "$it kbps" }
+
+    // #########################################################################
 
     private fun handleWildBridgeMenuItem(itemId: Int): Boolean {
         return when (itemId) {
@@ -1793,12 +2030,20 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
                 showWebRTCResolutionDialog()
                 true
             }
+            8 -> { showSrtBitrateDialog(); true }
+            9 -> { showSrtKeyframeDialog(); true }
+            10 -> { showSrtLatencyDialog(); true }
+            11 -> { showSrtOverheadDialog(); true }
+            12 -> { showSrtPayloadDialog(); true }
+            13 -> { showSrtMaxBwDialog(); true }
+            14 -> { showSrtAdaptiveDialog(); true }
+            15 -> { showSrtAdaptMinDialog(); true }
             6 -> {
                 if (!shouldAllowMockVideo()) return true
                 val nextValue = !isMockVideoEnabled()
                 sharedPreferences.edit().putBoolean(PREF_MOCK_VIDEO_ENABLED, nextValue).apply()
                 findViewById<Switch>(R.id.sw_mock_video)?.isChecked = nextValue
-                webRTCStreamer?.setMockVideoEnabled(nextValue)
+//                webRTCStreamer?.setMockVideoEnabled(nextValue)
                 refreshMockTelemetryMode()
                 true
             }
@@ -1976,7 +2221,7 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
                 setAttribute("serial", droneSerialNumber)
                 setAttribute("http", HTTP_PORT.toString())
                 setAttribute("telemetry", TELEMETRY_PORT.toString())
-                setAttribute("video", "whip")
+                setAttribute("video", "srt")
             }
             
             isMdnsRegistrationRequested = true
@@ -2404,6 +2649,43 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
                 if (method == "POST" && uri == "/send/listMedia") {
                     WildBridgeFlightLogger.logCommand(uri, postData)
                     val body: String = Payload.listAllMedia(mediaVM)
+                    val bodyBytes = body.toByteArray()
+                    writer.print("HTTP/1.1 200 OK\r\n")
+                    writer.print("Content-Type: application/json\r\n")
+                    writer.print("Content-Length: ${bodyBytes.size}\r\n")
+                    writer.print("Access-Control-Allow-Origin: *\r\n")
+                    writer.print("\r\n")
+                    writer.print(body)
+                    writer.flush()
+                    clientSocket.close()
+                    return
+                }
+
+                // SRT video (JSON): effective config and sender stats, plus POST /video/srt/config
+                // for the test harness (test/srt_test_matrix.py). The POST accepts only the values
+                // the settings menu offers and is refused while the motors are on.
+                val path = uri.substringBefore("?")
+                if (path.startsWith("/video/srt")) {
+                    val query = uri.substringAfter("?", "")
+                    val body: String = try {
+                        when {
+                            method == "GET" && path == "/video/srt" ->
+                                (srtStreamer?.effectiveConfig() ?: org.json.JSONObject().put("state", "absent")).toString()
+                            method == "GET" && path == "/video/srt/stats" ->
+                                (srtStreamer?.latestStats() ?: org.json.JSONObject()).toString()
+                            method == "GET" && path == "/video/srt/stats/history" -> {
+                                val n = Regex("(?:^|&)n=(\\d+)").find(query)?.groupValues?.get(1)?.toIntOrNull() ?: 60
+                                (srtStreamer?.statsHistory(n) ?: org.json.JSONArray()).toString()
+                            }
+                            method == "POST" && path == "/video/srt/config" ->
+                                applySrtConfigFromHttp(postData).toString()
+                            method == "POST" && path == "/video/srt/bitrate" ->
+                                setSrtBitrateFromHttp(postData).toString()
+                            else -> """{"error":"use GET /video/srt, GET /video/srt/stats, GET /video/srt/stats/history?n=60, POST /video/srt/config, POST /video/srt/bitrate"}"""
+                        }
+                    } catch (e: Exception) {
+                        org.json.JSONObject().put("error", e.message ?: e.javaClass.simpleName).toString()
+                    }
                     val bodyBytes = body.toByteArray()
                     writer.print("HTTP/1.1 200 OK\r\n")
                     writer.print("Content-Type: application/json\r\n")
