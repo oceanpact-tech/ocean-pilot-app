@@ -857,6 +857,8 @@ object DroneController {
         // Start new control loop session
         val loopId = startNewControlLoopSession() // The droneState will be updated to NAVIGATING
 
+        // Clear the flag before publishing the new id, or telemetry could pair it with the old result.
+        _isAltitudeReached = false
         val seq = _altitudeSeq.incrementAndGet()
 
         // Enable Virtual Stick and advanced mode
@@ -867,7 +869,6 @@ object DroneController {
         })
         virtualStickVM?.enableVirtualStickAdvancedMode()
 
-        _isAltitudeReached = false
         val controlLoopHandler = Handler(Looper.getMainLooper())
         val updateInterval = 100L // Update every 100 ms
 
@@ -882,6 +883,9 @@ object DroneController {
                 // CHECK IF WE SHOULD STILL BE RUNNING
                 if (!shouldControlLoopContinue(loopId)) {
                     setStick(0F, 0F, 0F, 0F)
+                    // Virtual stick lost: leave NAVIGATING, unless another loop took over.
+                    if (loopId == currentControlLoopId && droneStatus == DroneStatus.NAVIGATING)
+                        setDroneStatus(DroneStatus.IDLE)
                     return
                 }
 
@@ -940,6 +944,8 @@ object DroneController {
         // Start new control loop session
         val loopId = startNewControlLoopSession()
 
+        // Clear the flag before publishing the new id, or telemetry could pair it with the old result.
+        _isAltitudeReached = false
         val seq = _altitudeSeq.incrementAndGet()
 
         // Enable Virtual Stick and advanced mode
@@ -949,7 +955,6 @@ object DroneController {
         })
         virtualStickVM?.enableVirtualStickAdvancedMode()
 
-        _isAltitudeReached = false
         val controlLoopHandler = Handler(Looper.getMainLooper())
         val updateInterval = 100L // Update every 100 ms
 
@@ -961,6 +966,9 @@ object DroneController {
                 // CHECK IF WE SHOULD STILL BE RUNNING
                 if (!shouldControlLoopContinue(loopId)) {
                     setStick(0F, 0F, 0F, 0F)
+                    // Virtual stick lost: leave NAVIGATING, unless another loop took over.
+                    if (loopId == currentControlLoopId && droneStatus == DroneStatus.NAVIGATING)
+                        setDroneStatus(DroneStatus.IDLE)
                     return
                 }
 
