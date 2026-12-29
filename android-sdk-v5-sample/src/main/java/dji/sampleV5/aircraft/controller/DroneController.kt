@@ -2,6 +2,8 @@ package dji.sampleV5.aircraft.controller
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import dji.sampleV5.aircraft.DroneControlProfiles
 import dji.sampleV5.aircraft.models.BasicAircraftControlVM
 import dji.sampleV5.aircraft.models.VirtualStickVM
@@ -192,9 +194,79 @@ object DroneController {
 
     private val statusResetHandler = Handler(Looper.getMainLooper())
 
+    private val statusLock = Any()
+
     private fun setDroneStatus(status: DroneStatus) {
-        droneStatus = status
+        synchronized(statusLock) { droneStatus = status }
         droneStatusListener?.onDroneStatusChanged(status)
+    }
+
+    // ---- End of native maneuvers (takeoff, landing, RTH), detected from FC telemetry ----
+
+    private class ManeuverSession(val status: DroneStatus, val monitor: ManeuverMonitor)
+
+    /** Maneuver being tracked. Replaced by each new one, so a stale callback cannot end it. */
+    private var maneuverSession: ManeuverSession? = null
+
+    private const val MANEUVER_POLL_MS = 200L
+
+    private val areMotorsOnKey: DJIKey<Boolean> = FlightControllerKey.KeyAreMotorsOn.create()
+    private val isFlyingKey: DJIKey<Boolean> = FlightControllerKey.KeyIsFlying.create()
+    private val flightModeKey: DJIKey<FlightMode> = FlightControllerKey.KeyFlightMode.create()
+    private val fcConnectionKey: DJIKey<Boolean> = FlightControllerKey.KeyConnection.create()
+    private val velocityKey = FlightControllerKey.KeyAircraftVelocity.create()
+
+    /** Null while the FC is disconnected or has not reported its state yet. */
+    private fun readFlightSnapshot(): FlightSnapshot? {
+        if (fcConnectionKey.get(false) != true) return null
+        return FlightSnapshot(
+            motorsOn = areMotorsOnKey.get() ?: return null,
+            flying = isFlyingKey.get() ?: return null,
+            mode = flightModeKey.get(FlightMode.UNKNOWN),
+            verticalSpeed = velocityKey.get()?.z ?: 0.0
+        )
+    }
+
+    private fun beginManeuver(maneuver: Maneuver, status: DroneStatus): ManeuverSession {
+        val session = ManeuverSession(status, ManeuverMonitor(maneuver, SystemClock.elapsedRealtime()))
+        synchronized(statusLock) {
+            maneuverSession = session
+            droneStatus = status
+        }
+        droneStatusListener?.onDroneStatusChanged(status)
+        statusResetHandler.postDelayed({ pollManeuver(session) }, MANEUVER_POLL_MS)
+        return session
+    }
+
+    private fun onManeuverAccepted(session: ManeuverSession) {
+        statusResetHandler.post { session.monitor.onAccepted(SystemClock.elapsedRealtime()) }
+    }
+
+    private fun pollManeuver(session: ManeuverSession) {
+        // Superseded by another maneuver, or by manual override / abort / navigation.
+        if (!isCurrentManeuver(session)) return
+
+        val result = session.monitor.update(readFlightSnapshot(), SystemClock.elapsedRealtime())
+        if (result == ManeuverMonitor.Result.RUNNING) {
+            statusResetHandler.postDelayed({ pollManeuver(session) }, MANEUVER_POLL_MS)
+            return
+        }
+        Log.i("DroneController", "Maneuver ${session.status} ended: $result")
+        endManeuver(session)
+    }
+
+    private fun isCurrentManeuver(session: ManeuverSession): Boolean = synchronized(statusLock) {
+        maneuverSession === session && droneStatus == session.status
+    }
+
+    /** Returns to IDLE, unless something else already took over the status. */
+    private fun endManeuver(session: ManeuverSession) {
+        synchronized(statusLock) {
+            if (maneuverSession !== session || droneStatus != session.status) return
+            maneuverSession = null
+            droneStatus = DroneStatus.IDLE
+        }
+        droneStatusListener?.onDroneStatusChanged(DroneStatus.IDLE)
     }
     // ==================== End Drone Status ====================
 
@@ -203,6 +275,10 @@ object DroneController {
         virtualStickVM = stickVM
         WaypointMissionManager.getInstance().addWaylineExecutingInfoListener { executingInfo ->
             currentTargetKmzWaypointIndex = executingInfo.currentWaypointIndex
+        }
+        // destroy() drops the pending poll: resume it if the activity was recreated mid-maneuver.
+        synchronized(statusLock) { maneuverSession }?.let { session ->
+            statusResetHandler.post { pollManeuver(session) }
         }
     }
 
@@ -564,17 +640,14 @@ object DroneController {
     fun startTakeOff() {
         // Disable virtual sticks first to ensure no control loops are running before takeoff
         disableVirtualStick()
-        setDroneStatus(DroneStatus.TAKING_OFF)
+        val session = beginManeuver(Maneuver.TAKEOFF, DroneStatus.TAKING_OFF)
         basicAircraftControlVM?.startTakeOff(object : CommonCallbacks.CompletionCallbackWithParam<EmptyMsg> {
             override fun onSuccess(t: EmptyMsg?) {
                 ToastUtils.showToast("start takeOff onSuccess.")
-                // Auto-reset after ~12 s; telemetry will upgrade IDLE → HOVERING if airborne
-                statusResetHandler.postDelayed({
-                    if (droneStatus == DroneStatus.TAKING_OFF) setDroneStatus(DroneStatus.IDLE)
-                }, 12_000L)
+                onManeuverAccepted(session)
             }
             override fun onFailure(error: IDJIError) {
-                setDroneStatus(DroneStatus.IDLE)
+                endManeuver(session)
                 ToastUtils.showToast("start takeOff onFailure, $error")
             }
         })
@@ -629,7 +702,7 @@ object DroneController {
                     missionNameNoExt = missionName,
                     kmzPath = kmzOutPath,
                     onSuccess = {
-                        setDroneStatus(DroneStatus.TAKING_OFF)
+                        beginManeuver(Maneuver.TAKEOFF_TO_HEIGHT, DroneStatus.TAKING_OFF)
                         ToastUtils.showToast("start takeoff onSuccess. Target height: ${height}m.")
                     },
                     onFailure = { error ->
@@ -644,16 +717,14 @@ object DroneController {
     }
 
     fun startLanding() {
-        setDroneStatus(DroneStatus.LANDING)
-        statusResetHandler.postDelayed({
-            if (droneStatus == DroneStatus.LANDING) setDroneStatus(DroneStatus.IDLE)
-        }, 40_000L)
+        val session = beginManeuver(Maneuver.LANDING, DroneStatus.LANDING)
         basicAircraftControlVM?.startLanding(object : CommonCallbacks.CompletionCallbackWithParam<EmptyMsg> {
             override fun onSuccess(t: EmptyMsg?) {
                 ToastUtils.showToast("start landing onSuccess.")
+                onManeuverAccepted(session)
             }
             override fun onFailure(error: IDJIError) {
-                setDroneStatus(DroneStatus.IDLE)
+                endManeuver(session)
                 ToastUtils.showToast("start landing onFailure, $error")
             }
         })
@@ -662,34 +733,33 @@ object DroneController {
     fun startReturnToHome() {
         // CRITICAL: Disable virtual stick before RTH to prevent conflicts
         // Virtual stick mode can interfere with RTH causing erratic behaviorW
-        setDroneStatus(DroneStatus.RETURNING_HOME)
-        statusResetHandler.postDelayed({
-            if (droneStatus == DroneStatus.RETURNING_HOME) setDroneStatus(DroneStatus.IDLE)
-        }, 120_000L)
+        val session = beginManeuver(Maneuver.RETURN_TO_HOME, DroneStatus.RETURNING_HOME)
         cancelActiveControlLoop()
         
         virtualStickVM?.disableVirtualStick(object : CommonCallbacks.CompletionCallback {
             override fun onSuccess() {
                 // Virtual stick disabled, now safe to start RTH
-                executeRTH()
+                executeRTH(session)
             }
 
             override fun onFailure(error: IDJIError) {
                 // Virtual stick may already be disabled or we don't have control authority
                 // Still try RTH - the DJI SDK may handle it
-                executeRTH()
+                executeRTH(session)
             }
         })
     }
     
-    private fun executeRTH() {
+    private fun executeRTH(session: ManeuverSession) {
         basicAircraftControlVM?.startReturnToHome(object :
                 CommonCallbacks.CompletionCallbackWithParam<EmptyMsg> {
             override fun onSuccess(t: EmptyMsg?) {
                 ToastUtils.showToast("start RTH onSuccess.")
+                onManeuverAccepted(session)
             }
 
             override fun onFailure(error: IDJIError) {
+                endManeuver(session)
                 ToastUtils.showToast("start RTH onFailure,$error")
             }
         })
