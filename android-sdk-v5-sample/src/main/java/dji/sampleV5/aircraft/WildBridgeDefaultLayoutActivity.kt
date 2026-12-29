@@ -1148,6 +1148,7 @@ class WildBridgeDefaultLayoutActivity : DefaultLayoutActivity() {
         DroneController.droneStatusListener = object : DroneController.DroneStatusListener {
             override fun onDroneStatusChanged(status: DroneController.DroneStatus) {
                 WildBridgeFlightLogger.logStatus(status.name)
+                rebuildTelemetryCache() // Stream the new status now, not on the next FC push
                 mainHandler.post { updateDroneStatusView(status) }
             }
         }
